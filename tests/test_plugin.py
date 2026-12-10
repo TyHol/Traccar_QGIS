@@ -86,6 +86,9 @@ GEOFENCES = [   # one made in Traccar (own colour), one sent from QGIS before
     {"id": 8, "name": "Trail", "description": "", "calendarId": 0,
      "area": "LINESTRING (53.35 -6.30, 53.355 -6.29)", "attributes": {"createdByTraccarLiveQgis": True}},
 ]
+# Seconds until a sent point is stored, after the reply (Traccar holds new fixes about 3 s; -1: never), and
+# that the next /api/positions reply is held back
+SLOW = {"store": 0.0, "reply": 0.0}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -164,6 +167,15 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(400, {})
                 return
             OSMAND.append(q)
+
+            def store():
+                at = datetime.fromtimestamp(int(q["timestamp"][0]), timezone.utc)
+                fixes = POS.setdefault(dev["id"], [])
+                fixes.append(_fix(dev["id"], at, float(q["lon"][0]), float(q["lat"][0]), len(fixes)))
+            if SLOW["store"] == 0:
+                store()
+            elif SLOW["store"] > 0:
+                threading.Timer(SLOW["store"], store).start()
             self._json(200, {})
             return
         if not self._authed():
@@ -192,7 +204,9 @@ class Handler(BaseHTTPRequestHandler):
             frm, to = _p(q["from"][0]), _p(q["to"][0])
             body = [p for p in POS.get(d, []) if frm <= _p(p["fixTime"]) <= to]
         elif u.path == "/api/positions":
-            body = [v[-1] for v in POS.values() if v]
+            body = [v[-1] for k, v in POS.items() if v and any(x["id"] == k for x in DEVICES)]
+            pause, SLOW["reply"] = SLOW["reply"], 0.0
+            time.sleep(pause)
         else:
             self.send_response(404)
             self.end_headers()
@@ -1172,6 +1186,41 @@ def t16i_geofences():
         plugin.delete_geofence(7, "Lake sector")
         check("Yes deletes it from Traccar and from the list",
               wait(lambda: d.gf_table.rowCount() == 1) and [g["id"] for g in GEOFENCES] == [8])
+        # ── lists of geofences that arrive late ──
+        held, real_get = [], plugin.api.get
+
+        def hold_first(path, on_ok, on_err):
+            if path == "/api/geofences" and not held:
+                held.append(None)
+                real_get(path, lambda reply: held.append(lambda: on_ok(reply)), on_err)
+            else:
+                real_get(path, on_ok, on_err)
+        GEOFENCES.append({"id": 9, "name": "Old area", "area": "CIRCLE (53.35 -6.30, 100)", "attributes": {}})
+        plugin.load_geofences()
+        wait(lambda: d.gf_table.rowCount() == 2)
+        plugin.api.get = hold_first
+        plugin.load_geofences()                      # this reply, with 'Old area', is held up…
+        wait(lambda: len(held) == 2)
+        plugin.delete_geofence(9, "Old area")        # …until after the deletion
+        gone = wait(lambda: d.gf_table.rowCount() == 1)
+        held[1]()
+        check("a list asked for before a deletion, arriving after it, doesn't bring the geofence back",
+              gone and [g["id"] for g in plugin.geofences] == [8] and d.gf_table.rowCount() == 1,
+              [g["name"] for g in plugin.geofences])
+        wait(lambda: False, 0.5)                     # (the reload after the deletion)
+        held.clear()
+        plugin.load_geofences()
+        wait(lambda: len(held) == 2)
+        GEOFENCES.append({"id": 10, "name": "New area", "area": "CIRCLE (53.35 -6.30, 100)", "attributes": {}})
+        plugin.load_geofences()
+        came = wait(lambda: d.gf_table.rowCount() == 2)
+        held[1]()
+        check("an older list arriving after a newer one is ignored",
+              came and [g["id"] for g in plugin.geofences] == [10, 8], [g["name"] for g in plugin.geofences])
+        plugin.api.get = real_get
+        GEOFENCES[:] = [g for g in GEOFENCES if g["id"] == 8]
+        plugin.load_geofences()
+        wait(lambda: d.gf_table.rowCount() == 1)
     finally:
         QColorDialog.getColor, QMessageBox.question = orig_color, orig_q
     plugin.cfg["geofence_color"] = "#6A1B9A"
@@ -1316,7 +1365,9 @@ def t16j_send_form_and_tools():
               and [x for x in DEVICES if x["name"] == "Clue 9"][0].get("contact") == "Team 2"
               and [x for x in DEVICES if x["name"] == "Clue 9"][0]["uniqueId"].startswith("qgis-clue-9-"),
               DEVICES[-1])
+        wait(lambda: not plugin.pending_points, 12)
         DEVICES[:] = [x for x in DEVICES if x["name"] != "Clue 9"]
+        phone_fixes = list(POS[1])                      # ("Phone A" is moved below: put back at the end)
         # ── a sent point stays on the map until a refresh shows the real device ──
         pend = lambda n: [m for m in plugin.pending_points if m["name"] == n]     # noqa: E731
         plugin.set_live(False)
@@ -1355,6 +1406,75 @@ def t16j_send_form_and_tools():
                   wait(lambda: len(OSMAND) == n_fix + 2) and not asked)
         finally:
             QMessageBox.question = orig_q
+        # ── a second point for the same name; Traccar answers at once, but stores it 3 s later ──
+        wait(lambda: not plugin.pending_points, 12)
+        POS[1][:] = phone_fixes
+        cid = next(dv for dv, d in plugin.devices.items() if d["name"] == "Clue 10")
+        lost, both, labels = [], [], []
+
+        def drawn():                                    # the device's own marker is drawn
+            return cid in plugin._overlay_data()[1] and any(m["label"] == "Clue 10" for m in plugin._item.markers)
+
+        def marker_at(lat):
+            p = plugin.marker_pos.get(cid)
+            return p is not None and abs(p["latitude"] - lat) < 1e-6
+
+        def moved():
+            if not marker_at(53.3635) and not pend("Clue 10"):
+                lost.append(dict(plugin.marker_pos.get(cid) or {}))
+            if pend("Clue 10"):
+                text = ", ".join(m["label"] for m in plugin._pending_item.points)
+                if text not in labels:
+                    labels.append(text)
+                if pend("Clue 10")[0]["uid"] and drawn():
+                    both.append(time.time())
+            return marker_at(53.3635)
+        check("first point's marker drawn", drawn())
+        SLOW["store"] = 3.0
+        plugin.send_point_to({"name": "Clue 10"}, 53.3635, -6.3035)
+        check("second point of a name: shown all along (not back at the first one) until its marker is there",
+              wait(moved, 12) and not lost, lost[:1])
+        check("…then its stand-in goes", wait(lambda: not pend("Clue 10"), 1), plugin.pending_points)
+        check("…meanwhile the old marker is hidden", drawn() and not both, len(both))
+        check("…and '(sending…)' shows only briefly", labels == ["Clue 10 (sending…)", "Clue 10"], labels)
+        SLOW["store"] = -1.0                            # …and one that Traccar never keeps
+        bars, orig_bar = [], plugin._bar
+        plugin._bar = lambda msg, *a, **k: bars.append(msg) or orig_bar(msg, *a, **k)
+        try:
+            plugin.send_point_to({"name": "Clue 10"}, 53.364, -6.303)
+            wait(lambda: pend("Clue 10")[0]["confirmed"] is not None)
+            hid = not drawn()
+            for _ in range(20):
+                plugin._pending_tick()
+            check("…if it doesn't arrive, the old marker is back", hid and drawn(), (hid, drawn()))
+            check("a point Traccar doesn't keep: its stand-in goes in the end, and says so",
+                  not pend("Clue 10") and any("isn't showing" in b for b in bars), bars)
+            # ── two Live updates on the way at once (weak signal): an older reply arriving last is ignored ──
+            SLOW["reply"] = 1.5
+            plugin.poll_live()
+            wait(lambda: SLOW["reply"] == 0)
+            POS[cid].append(_fix(cid, datetime.now(timezone.utc).replace(microsecond=0) + timedelta(seconds=1),
+                                 -6.301, 53.366, 900))
+            plugin.poll_live()
+            newer = wait(lambda: marker_at(53.366))
+            wait(lambda: False, 2)
+            check("a Live reply that arrives after a newer one is ignored", newer and marker_at(53.366),
+                  plugin.marker_pos.get(cid))
+            # ── deleted before Traccar has stored the last point sent to it ──
+            SLOW["store"] = 3.0
+            plugin.send_point_to({"name": "Clue 10"}, 53.367, -6.300)
+            wait(lambda: pend("Clue 10")[0]["confirmed"] is not None)
+            try:
+                QMessageBox.question = staticmethod(lambda *a, **k: yes)
+                plugin.delete_sent_point(cid)
+            finally:
+                QMessageBox.question = orig_q
+            wait(lambda: cid not in plugin.devices)
+            check("deleting a point takes the stand-in of one still being sent to it along",
+                  not pend("Clue 10"), plugin.pending_points)
+        finally:
+            plugin._bar = orig_bar
+            SLOW.update(store=0.0, reply=0.0)
         plugin.cfg["send_url"] = URL + "/nope/"         # not an OsmAnd port: the fix is refused
         plugin.send_point_to({"name": "Clue 11"}, 53.363, -6.306)
         check("a point Traccar refuses: its marker goes at once",

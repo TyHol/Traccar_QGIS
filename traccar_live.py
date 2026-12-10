@@ -470,6 +470,7 @@ DEVICE_COLORS = ("#FF2222", "#1166FF", "#00CC22", "#FF8800", "#AA00CC", "#00BBCC
 STALE_COLOR = "#9E9E9E"                   # the centre and label of a device whose last fix is old
 SELECT_COLOR = "#FFD600"                  # ring round the clicked device
 CASING = QColor(0, 0, 0, 204)             # dark edge of tracks and markers: they stand out on any map
+SENDING_S = 2.5                           # how long a point being sent says "(sending…)"
 CLICK_PX = 12                             # a click this close to a device is on it
 
 
@@ -1194,6 +1195,16 @@ def create_geofence_tables(path, crs_authid="EPSG:4326"):
 #  Live view drawn on the map (no layers)
 # ════════════════════════════════════════════════════════════════════════════
 
+def _paint_disc(painter, c, color):
+    """A device's marker, centred on canvas point c."""
+    painter.setPen(_NO_PEN)
+    painter.setBrush(QBrush(CASING))
+    painter.drawEllipse(c, 9.0, 9.0)
+    painter.setPen(QPen(QColor("white"), 2))
+    painter.setBrush(QBrush(color))
+    painter.drawEllipse(c, 7.0, 7.0)
+
+
 class _LiveItem(QgsMapCanvasItem):
     """Tracks, markers, labels and accuracy circles painted straight onto the map
     canvas. Covers the visible extent; QGIS calls updatePosition() on every pan /
@@ -1265,12 +1276,7 @@ class _LiveItem(QgsMapCanvasItem):
                     painter.setPen(QPen(edge, 1))
                     painter.setBrush(QBrush(fill))
                     painter.drawEllipse(c, r, r)
-            painter.setPen(_NO_PEN)
-            painter.setBrush(QBrush(CASING))
-            painter.drawEllipse(c, 9.0, 9.0)
-            painter.setPen(QPen(QColor("white"), 2))
-            painter.setBrush(QBrush(m["color"]))
-            painter.drawEllipse(c, 7.0, 7.0)
+            _paint_disc(painter, c, m["color"])
             if not m["fresh"]:                 # an old fix: a grey centre
                 painter.setBrush(QBrush(QColor(STALE_COLOR)))
                 painter.drawEllipse(c, 2.5, 2.5)
@@ -1331,9 +1337,8 @@ class _GeofenceItem(_LiveItem):
 
 
 class _PendingItem(_LiveItem):
-    """Points just sent to Traccar, drawn at once until a refresh shows the real device:
-    a dashed ring in the device's colour and "name (sending…)". points: [{"pt": QgsPointXY in
-    map coordinates, "label": str, "color": "#rrggbb"}]."""
+    """Points just sent to Traccar, drawn at once until a refresh has them: the device's marker,
+    greyed out. points: [{"pt": QgsPointXY in map coordinates, "label": str ("" = none), "color": "#rrggbb"}]."""
 
     def __init__(self, canvas):
         super().__init__(canvas)
@@ -1346,21 +1351,16 @@ class _PendingItem(_LiveItem):
         font = QFont()
         font.setPointSizeF(9)
         font.setBold(True)
-        font.setItalic(True)
         for m in self.points:
             c = self.toCanvasCoordinates(m["pt"]) - off
-            color = QColor(m["color"])
-            fill = QColor(color)
-            fill.setAlpha(90)
-            pen = QPen(color, 2.5)
-            pen.setStyle(_e(Qt, "PenStyle", "DashLine"))
-            painter.setPen(pen)
-            painter.setBrush(QBrush(fill))
-            painter.drawEllipse(c, 7.5, 7.5)
-            path = QPainterPath()
-            path.addText(c + QPointF(10, -8), font, m["label"])
-            painter.strokePath(path, QPen(QColor(255, 255, 255, 230), 3))
-            painter.fillPath(path, QBrush(color.darker(130)))
+            painter.setOpacity(0.5)
+            _paint_disc(painter, c, QColor(m["color"]))
+            painter.setOpacity(1.0)
+            if m["label"]:
+                path = QPainterPath()
+                path.addText(c + QPointF(11, -7), font, m["label"])
+                painter.strokePath(path, QPen(QColor(255, 255, 255, 230), 3))
+                painter.fillPath(path, QBrush(QColor(STALE_COLOR).darker(160)))
 
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -2645,16 +2645,23 @@ class TraccarLive:
         self._tools = {}           # "send" / "circle" → _ClickTool
         self._send_replies = set()
         self.geofences = []        # [{id, name, area, mine, raw, color, kind}] from Traccar, by name
+        self._gf_asked = 0         # loads of them asked for so far…
+        self._gf_valid = 0         # …and the first whose reply still counts (see load_geofences)
         self._gf_item = None       # canvas item drawing them
         self._send_name = ""       # last name sent to, offered again on the next click
         self._load_gen = 0         # +1 per full load: replies for an older one are ignored
+        self._poll_asked = 0       # Live updates asked for so far…
+        self._poll_shown = 0       # …and the newest one shown: the reply to an older one is ignored
         self._prev = None          # (win, tracks, latest) before a reload: shown again if it fails
         self.reload_pending = False   # a full load failed: Live tries it again instead of an update
         self.catch_up = None       # {from, ids (None = all)}: fixes still to fetch — between the last fix held
         #                            and a device's new one, missed by failed Live updates, or of devices a
         #                            load couldn't get
         self._catch_job = None     # {cu, started, gen}: the catch-up being fetched now
-        self.pending_points = []   # points just sent: drawn until a refresh shows the real device
+        self.pending_points = []   # points just sent, drawn until a refresh has them: [{key, name, lat, lon,
+        #                            since, confirmed (when Traccar accepted it, or None), tries, uid,
+        #                            t (fix time, s)}]
+        self._moved = set()        # the devices whose old markers are hidden for them (see _moving_ids)
         self._pending_item = None
         self.groups = []           # Traccar groups and calendars, for the send form
         self.calendars = []
@@ -3086,7 +3093,6 @@ class TraccarLive:
             self._ui()
             return
         self.loading, self.load_started = True, time.time()
-        started = self.load_started
         self._load_gen += 1
         gen = self._load_gen
         self.status_msg = "Loading…"
@@ -3140,7 +3146,7 @@ class TraccarLive:
                     else:
                         self.last_error = ""
                     self._rebuild()
-                    self._settle_pending(started)
+                    self._settle_pending()
                     # a new window / Refresh: rewrite every track (but not one kept from before)
                     self._auto_track_upto = {d: t for d, t in getattr(self, "_auto_track_upto", {}).items()
                                              if d in failed}
@@ -3271,7 +3277,9 @@ class TraccarLive:
         self.load_geofences()
         if not self.win["moving"]:
             return
-        started = time.time()
+        gen = self._load_gen
+        self._poll_asked += 1
+        asked = self._poll_asked
 
         def fail(msg):
             self._error(msg)
@@ -3285,8 +3293,9 @@ class TraccarLive:
 
             def got_latest(positions):
                 w = self.win
-                if w is None:
-                    return
+                if w is None or gen != self._load_gen or asked < self._poll_shown:
+                    return                               # a load since, or a newer update overtook it
+                self._poll_shown = asked
                 now = datetime.now(timezone.utc)
                 end = w["end"]
                 frm = now - timedelta(minutes=w["trim"]) if w["trim"] else w["frm"]
@@ -3314,7 +3323,7 @@ class TraccarLive:
                 self.last_update = now.astimezone().strftime("%H:%M:%S")
                 self.last_error = ""
                 self._rebuild()
-                self._settle_pending(started)
+                self._settle_pending()
                 self._auto_save()
                 if self.catch_up is not None:
                     self._run_catch_up()
@@ -3485,6 +3494,7 @@ class TraccarLive:
         self.set_cfg(key, bool(on))
         if key in ("show_geofences", "show_labels"):
             self._draw_geofences()
+            self._draw_pending()
             if key == "show_geofences":
                 return
         if key == "show_tracks" or (key == "show_markers" and not on):
@@ -3668,7 +3678,8 @@ class TraccarLive:
         between the two fixes either side of it, which is also where the marker goes."""
         tracks = self._shown(self.tracks)
         if self.play_t is None:
-            return tracks, self._shown(self.marker_pos)
+            moving = self._moving_ids()
+            return tracks, {d: p for d, p in self._shown(self.marker_pos).items() if d not in moving}
         times, t = self._play_times(), self.play_t.timestamp()
         out_tracks, out_markers = {}, {}
         for dev_id, pts in tracks.items():
@@ -4309,30 +4320,38 @@ class TraccarLive:
             "QField — it may be a real tracker, and its track will jump there.\n\nMove it?" % (name, uid),
             yes | no, no) == yes
 
-    # ── Points being sent: shown at once, until a refresh after Traccar accepted them ──
+    # ── Points being sent: shown at once, until a refresh has the real device there ──
     def _add_pending(self, name, lat, lon):
         self._pending_seq = getattr(self, "_pending_seq", 0) + 1
         self.pending_points.append({"key": self._pending_seq, "name": name, "lat": lat, "lon": lon,
-                                    "confirmed": None})
+                                    "since": time.time(), "confirmed": None, "tries": 0, "uid": "", "t": 0})
         self._draw_pending()
+        QTimer.singleShot(int(SENDING_S * 1000) + 50, lambda: self.pending_points and self._draw_pending())
         return self._pending_seq
 
     def _drop_pending(self, key):
         self.pending_points = [m for m in self.pending_points if m["key"] != key]
         self._draw_pending()
 
+    def _address_pending(self, key, uid, t):
+        """The point goes to the device with identifier uid, as its fix at time t (s)."""
+        for m in self.pending_points:
+            if m["key"] == key:
+                m.update(uid=uid, t=t)
+        self._draw_pending()
+
     def _confirm_pending(self, key):
+        """Traccar accepted the point."""
         for m in self.pending_points:
             if m["key"] == key:
                 m["confirmed"] = time.time()
-                m["tries"] = 0
         if not self.pending_timer.isActive():
             self.pending_timer.start()
 
     def _pending_tick(self):
-        """Every 2 s after Traccar accepted a point: refresh until the real device is shown (the
+        """Every 2 s after Traccar accepted a point: refresh until the real device is shown there (the
         refresh drops the stand-in). In a fixed past window, or with nothing loaded, it can't be
-        shown: drop it now. Gives up after 5 tries."""
+        shown: drop it now. Gives up after 15 tries."""
         done = [m for m in self.pending_points if m["confirmed"] is not None]
         if not done:
             self.pending_timer.stop()
@@ -4346,19 +4365,44 @@ class TraccarLive:
             return
         for m in done:
             m["tries"] += 1
-            if m["tries"] > 5:
+            if m["tries"] > 15:
                 self._drop_pending(m["key"])
+                self._bar("'%s' was sent, but Traccar isn't showing it yet" % m["name"], _MSG_INFO, 6)
         if not self.loading:
             self.poll_live()
 
-    def _settle_pending(self, fetch_started):
-        """A refresh that started after Traccar accepted a point shows the real device: drop the stand-in."""
-        keep = [m for m in self.pending_points if m["confirmed"] is None or m["confirmed"] > fetch_started]
+    def _arrived(self, m):
+        """Is the device at the sent spot now, or has it a fix as new? Traccar accepts a point at once but
+        holds it a few seconds (3 by default, to put fixes in order): until then a refresh has the device's
+        old spot."""
+        p = self.latest.get(self._id_of(m["uid"]))
+        return p is not None and (p["_t"].timestamp() >= m["t"] or (
+            abs(p["latitude"] - m["lat"]) < 1e-6 and abs(p["longitude"] - m["lon"]) < 1e-6))
+
+    def _id_of(self, uid):
+        """The device (id) with this identifier, or None."""
+        return next((d for d, info in self.devices.items() if uid and info["uniqueId"] == uid), None)
+
+    def _moving_ids(self):
+        """The devices a point is being sent to: their old markers are hidden until it has arrived, or
+        failed. Not in a past window, where the point won't show."""
+        if self.win is None or not self.win["moving"]:
+            return set()
+        return {self._id_of(m["uid"]) for m in self.pending_points} - {None}
+
+    def _settle_pending(self):
+        """After a refresh: drop the stand-ins of the points it has."""
+        keep = [m for m in self.pending_points if m["confirmed"] is None or not self._arrived(m)]
         if len(keep) != len(self.pending_points):
             self.pending_points = keep
             self._draw_pending()
 
     def _draw_pending(self):
+        moved = self._moving_ids()
+        if moved != self._moved:                         # hide / show those devices' own markers
+            self._moved = moved
+            if self.win is not None:
+                self._update_overlays()
         canvas = self.iface.mapCanvas()
         if not self.pending_points:
             if self._pending_item is not None:
@@ -4372,13 +4416,18 @@ class TraccarLive:
         if self._pending_item is None:
             self._pending_item = _PendingItem(canvas)
         tr = QgsCoordinateTransform(WGS84, canvas.mapSettings().destinationCrs(), QgsProject.instance())
-        pts = []
-        for m in self.pending_points:
+        pts, now = [], time.time()
+        for m in {m["name"].lower(): m for m in self.pending_points}.values():     # the last one for each name
             try:
                 pt = tr.transform(QgsPointXY(m["lon"], m["lat"]))
             except QgsCsException:
                 continue
-            pts.append({"pt": pt, "label": "%s (sending…)" % m["name"], "color": self._color_by_name(m["name"])})
+            label = m["name"] if self.cfg["show_labels"] else ""
+            if now - m["since"] < SENDING_S:
+                label = m["name"] + " (sending…)"
+            dev_id = self._id_of(m["uid"])
+            pts.append({"pt": pt, "label": label,
+                        "color": self._color(dev_id) if dev_id is not None else self._color_by_name(m["name"])})
         self._pending_item.points = pts
         self._pending_item.updatePosition()
         self._pending_item.update()
@@ -4387,8 +4436,13 @@ class TraccarLive:
     def load_geofences(self):
         if not self.cfg["username"]:
             return
+        self._gf_asked += 1
+        asked = self._gf_asked
 
         def ok(gfs):
+            if asked < self._gf_valid:       # arrived after a newer list, or a change made here since
+                return
+            self._gf_valid = asked
             self.geofences = []
             for g in gfs:
                 attrs = g.get("attributes") or {}
@@ -4506,6 +4560,7 @@ class TraccarLive:
         """Draw geofences being sent straight away (marked 'sending…'), so a shape doesn't vanish
         between sending it and Traccar's reply. The reload after sending replaces them with
         Traccar's copies — or removes them if Traccar refused."""
+        self._gf_valid = self._gf_asked + 1          # lists asked for before now don't have them
         names = {n.strip().lower() for n, _a, _s in items}
         keep = [g for g in self.geofences if not (g["mine"] and g["name"].strip().lower() in names)]
         for k, (name, area, _simp) in enumerate(items, 1):
@@ -4698,8 +4753,10 @@ class TraccarLive:
             return
 
         def done(_none):
+            self._gf_valid = self._gf_asked + 1      # lists asked for before now still have it
             self.geofences = [g for g in self.geofences if g["id"] != gid]
             self._draw_geofences()
+            self.load_geofences()
             self._bar("Deleted the geofence '%s' from Traccar" % name, _MSG_OK, 4)
 
         self.api.delete("/api/geofences/%d" % gid, done,
@@ -4784,7 +4841,7 @@ class TraccarLive:
         """Ask, then delete a Send point device (and its positions) from Traccar."""
         if not self.is_sent_point(dev_id):
             return
-        name = self._name(dev_id)
+        name, uid = self._name(dev_id), self.devices[dev_id].get("uniqueId")
         yes = _e(QMessageBox, "StandardButton", "Yes")
         no = _e(QMessageBox, "StandardButton", "No")
         if QMessageBox.question(self.iface.mainWindow(), "Traccar Live – Delete point",
@@ -4793,6 +4850,8 @@ class TraccarLive:
             return
 
         def done(_none):
+            for m in [m for m in self.pending_points if m["uid"] == uid]:
+                self._drop_pending(m["key"])
             self.devices.pop(dev_id, None)
             for d in (self.tracks, self.latest, self.marker_pos, self._line_cache):
                 d.pop(dev_id, None)
@@ -4804,8 +4863,9 @@ class TraccarLive:
 
     def _send_fix(self, base, dev, name, lat, lon, t, where, key=None, created=None):
         """OsmAnd fix for the device with identifier dev (shown to the user as name); key: its
-        stand-in marker (kept until a refresh after this fix, dropped if it fails); created: the id of a
+        stand-in marker (kept until a refresh has this fix, dropped if it fails); created: the id of a
         device just added for it — removed again if Traccar refuses this first fix (no empty devices)."""
+        self._address_pending(key, dev, t)
         url = "%s%sid=%s&lat=%.7f&lon=%.7f&timestamp=%d&valid=true" % (
             base, "&" if "?" in base else "?", _quote(dev, safe=""), lat, lon, t)
         req = QNetworkRequest(QUrl(url))

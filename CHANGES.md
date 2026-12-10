@@ -1,6 +1,6 @@
 # Traccar Live (QGIS) — Changes
 
-## v0.4.3 (in development)
+## v0.4.3 — Works out of coverage, keeps every fix, click a device for its track
 
 - **Auto-save catches up when the time window gets wider.** Each fix not yet in the positions layer is
   saved (matched by device and fix time), so widening e.g. 1 h → 3 h saves the earlier fixes too, and
@@ -35,7 +35,17 @@
 - **Tracks are easier to see**: thicker, with a dark edge, as in the QField plugin.
 - **An old fix keeps its device's colour**, on its track too: the marker gets a grey centre (a grey edge in
   temporary layers) instead of turning grey all over. The device list shows each colour as a square.
-- Tests: 259 checks.
+- **A deleted geofence stays deleted.** A list of geofences asked for just before deleting one, but
+  arriving just after, could bring it back on the map until the next refresh (and take away one still
+  being sent). Such late lists are now ignored.
+- **A second point for the same name stays where you put it.** Traccar accepts a point at once but holds it
+  about 3 seconds before storing it, so the refresh in between still had the first spot and the marker
+  went back there until the next one. Now the new spot stays, greyed out, and the old marker is hidden,
+  until Traccar has the point; "(sending…)" shows only for a moment. If the point is refused, or Traccar
+  doesn't show it within half a minute (a message says so), the old marker comes back.
+- **A late Live reply can't move a marker back.** On a weak connection, the answer to an older update that
+  arrives after a newer one is now ignored.
+- Tests: 270 checks, all pass on QGIS 3.44 LTR (Qt 5) and 4.4 (Qt 6).
 
 ## v0.4.2 — Save geofences, safer sending, Live by default
 
