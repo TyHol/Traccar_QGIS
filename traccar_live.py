@@ -45,7 +45,9 @@ from html import escape as _xml
 from datetime import datetime, timezone, timedelta
 from urllib.parse import quote as _quote
 
-from qgis.PyQt.QtCore import QTimer, QSettings, QDateTime, QDate, QTime, QUrl, Qt, QPointF
+from qgis.PyQt.QtCore import (
+    QTimer, QSettings, QDateTime, QDate, QTime, QUrl, Qt, QPointF, QObject, QEvent,
+)
 from qgis.PyQt.QtGui import (
     QColor, QCursor, QIcon, QPainter, QPen, QBrush, QFont, QPolygonF, QPainterPath, QTransform, QPixmap,
 )
@@ -64,14 +66,14 @@ from qgis.core import (
     QgsCoordinateReferenceSystem, QgsCoordinateTransform, QgsRectangle, QgsCsException,
     QgsVectorFileWriter, QgsVectorLayerUtils, QgsWkbTypes, QgsMessageLog,
     QgsNetworkAccessManager, QgsMapLayerProxyModel, QgsFieldProxyModel,
-    QgsMarkerSymbol, QgsLineSymbol, QgsSimpleMarkerSymbolLayer, QgsSymbolLayer,
+    QgsMarkerSymbol, QgsLineSymbol, QgsSimpleMarkerSymbolLayer, QgsSimpleLineSymbolLayer, QgsSymbolLayer,
     QgsSingleSymbolRenderer, QgsProperty, QgsUnitTypes,
     QgsPalLayerSettings, QgsTextFormat, QgsTextBufferSettings,
     QgsVectorLayerSimpleLabeling,
 )
 from qgis.gui import (
     QgsMapLayerComboBox, QgsFieldComboBox, QgsMapCanvasItem, QgsDockWidget, QgsProjectionSelectionWidget,
-    QgsMapToolEmitPoint, QgsMapTool, QgsRubberBand,
+    QgsMapToolEmitPoint, QgsMapTool, QgsRubberBand, QgsVertexMarker,
 )
 
 try:
@@ -139,6 +141,11 @@ _ANTIALIAS = _e(QPainter, "RenderHint", "Antialiasing")
 _CAP_ROUND = _e(Qt, "PenCapStyle", "RoundCap")
 _JOIN_ROUND = _e(Qt, "PenJoinStyle", "RoundJoin")
 _NO_BRUSH = _e(Qt, "BrushStyle", "NoBrush")
+_NO_PEN = _e(Qt, "PenStyle", "NoPen")
+_LEFT_BTN = _e(Qt, "MouseButton", "LeftButton")
+_EV_PRESS = _e(QEvent, "Type", "MouseButtonPress")
+_EV_RELEASE = _e(QEvent, "Type", "MouseButtonRelease")
+_TOOL_EDIT = _e(QgsMapTool, "Flag", "EditTool")
 _CHECKED = _e(Qt, "CheckState", "Checked")
 _UNCHECKED = _e(Qt, "CheckState", "Unchecked")
 _PARTIAL = _e(Qt, "CheckState", "PartiallyChecked")
@@ -216,6 +223,7 @@ ROUTE_BATCH = 50                # devices per route-report request when loading 
 AUTO_TRACK_FACTOR = 20          # auto-save: wait 20x a track rewrite's time before the next one…
 AUTO_TRACK_MAX_WAIT = 600       # …but never more than 10 minutes
 CATCH_UP_MARGIN = timedelta(minutes=5)    # after missed Live updates, fetch from this long before the last good one
+CATCH_UP_TIMEOUT = 60                     # seconds: a fetch of missed fixes not answered by then is made again
 SAVED_READ_MARGIN = timedelta(hours=14)   # auto-save reads saved fixes from this long before the oldest
 #                                           one it might save (covers fix_times stored in local time)
 
@@ -452,11 +460,37 @@ def uk_grid_ref(x, y):
     return "%s%s %05d %05d" % (_OS_LETTERS[first], _OS_LETTERS[second], x % 100000, y % 100000)
 
 
-def _device_color(name):
-    """Deterministic colour from the device name — same name, same colour."""
-    # MD5 only spreads names over the colour wheel — not used for security
-    hue = int(hashlib.md5(str(name).encode(), usedforsecurity=False).hexdigest()[:4], 16) % 360
-    return QColor.fromHsv(hue, 190, 200).name()
+# Device colours that are easy to tell apart — the first eight most of all — and to see on any map; none is
+# like the grey of an old fix. The QField plugin has the same list and rule (_assignColors), so a device has
+# the same colour in both.
+DEVICE_COLORS = ("#FF2222", "#1166FF", "#00CC22", "#FF8800", "#AA00CC", "#00BBCC", "#FF66BB", "#AA6611",
+                 "#008811", "#AA99FF", "#BB1166", "#EE22FF", "#AADD77", "#6655AA", "#1188BB", "#99AA44")
+
+
+STALE_COLOR = "#9E9E9E"                   # the centre and label of a device whose last fix is old
+SELECT_COLOR = "#FFD600"                  # ring round the clicked device
+CASING = QColor(0, 0, 0, 204)             # dark edge of tracks and markers: they stand out on any map
+CLICK_PX = 12                             # a click this close to a device is on it
+
+
+def _color_start(name):
+    """Where in the first eight colours a device name falls."""
+    # MD5 only spreads the names out — not used for security
+    return int(hashlib.md5(str(name).encode(), usedforsecurity=False).hexdigest()[:4], 16) % 8
+
+
+def _assign_colors(names):
+    """{device id: name} → {device id: colour}: a different colour each, until there are more devices than
+    colours. In order of Traccar id, so a device added later doesn't change the others': each takes a
+    least-used colour, from the first eight if it can, starting where its name falls."""
+    used, out = [0] * len(DEVICE_COLORS), {}
+    for dev_id in sorted(names):
+        start = _color_start(names[dev_id])
+        order = [first + (start + k) % 8 for first in range(0, len(DEVICE_COLORS), 8) for k in range(8)]
+        best = min(order, key=lambda j: used[j])
+        used[best] += 1
+        out[dev_id] = DEVICE_COLORS[best]
+    return out
 
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -613,6 +647,35 @@ def osmand_url(cfg):
         return url if "://" in url else "http://" + url
     host = QUrl(cfg["server_url"] or DEFAULT_URL).host()
     return "http://%s:%d/" % (host, OSMAND_PORT) if host else ""
+
+
+class _ClickWatcher(QObject):
+    """Left clicks on the map (not drags) → on_click(x, y) in canvas pixels, without taking them from
+    the map tool in use."""
+
+    def __init__(self, canvas, on_click):
+        super().__init__(canvas)
+        self._viewport, self._on_click, self._press = canvas.viewport(), on_click, None
+        self._viewport.installEventFilter(self)
+
+    def remove(self):
+        try:
+            self._viewport.removeEventFilter(self)
+            self.deleteLater()
+        except RuntimeError:
+            pass
+
+    def eventFilter(self, _obj, event):  # noqa: N802 (Qt API)
+        kind = event.type()
+        if kind in (_EV_PRESS, _EV_RELEASE) and event.button() == _LEFT_BTN:
+            pos = event.position().toPoint() if hasattr(event, "position") else event.pos()
+            if kind == _EV_PRESS:
+                self._press = pos
+            else:
+                press, self._press = self._press, None
+                if press is not None and (pos - press).manhattanLength() <= 4:
+                    self._on_click(pos.x(), pos.y())
+        return False
 
 
 class _ClickTool(QgsMapToolEmitPoint):
@@ -1140,8 +1203,8 @@ class _LiveItem(QgsMapCanvasItem):
         super().__init__(canvas)
         self._canvas = canvas
         self.tracks = []     # [(QColor, QPolygonF in map coordinates)]
-        self.markers = []     # [{"pt", "acc_pt", "color", "label", "tip"}]
-        self.show_markers = self.show_labels = self.show_tracks = True
+        self.markers = []     # [{"pt", "acc_pt", "color", "fresh", "label", "tip"}]
+        self.show_markers = self.show_labels = True
         self.show_accuracy = False
         self.setZValue(50)
         self.updatePosition()
@@ -1168,19 +1231,22 @@ class _LiveItem(QgsMapCanvasItem):
             return self.toCanvasCoordinates(pt) - off
 
         painter.setRenderHint(_ANTIALIAS, True)
-        if self.show_tracks and self.tracks:
+        if self.tracks:
             # Every vertex, drawn natively: the map → screen step is one transform, not a Python loop
             painter.save()
             painter.setTransform(self._map_to_item(off), True)
+            painter.setBrush(QBrush(_NO_BRUSH))
             for color, poly in self.tracks:
-                pen = QPen(color)
-                pen.setWidthF(3.0)
-                pen.setCosmetic(True)          # 3 px whatever the transform's scale
-                pen.setCapStyle(_CAP_ROUND)
-                pen.setJoinStyle(_JOIN_ROUND)
-                painter.setPen(pen)
-                painter.setBrush(QBrush(_NO_BRUSH))
-                painter.drawPolyline(poly)
+                # a dark edge, except on a track drawn faint (playback)
+                strokes = ((CASING, 7.0), (color, 4.0)) if color.alpha() == 255 else ((color, 3.0),)
+                for stroke, width in strokes:
+                    pen = QPen(stroke)
+                    pen.setWidthF(width)
+                    pen.setCosmetic(True)      # in px, whatever the transform's scale
+                    pen.setCapStyle(_CAP_ROUND)
+                    pen.setJoinStyle(_JOIN_ROUND)
+                    painter.setPen(pen)
+                    painter.drawPolyline(poly)
             painter.restore()
         if not self.show_markers:
             return
@@ -1199,14 +1265,20 @@ class _LiveItem(QgsMapCanvasItem):
                     painter.setPen(QPen(edge, 1))
                     painter.setBrush(QBrush(fill))
                     painter.drawEllipse(c, r, r)
+            painter.setPen(_NO_PEN)
+            painter.setBrush(QBrush(CASING))
+            painter.drawEllipse(c, 9.0, 9.0)
             painter.setPen(QPen(QColor("white"), 2))
             painter.setBrush(QBrush(m["color"]))
-            painter.drawEllipse(c, 6.5, 6.5)
+            painter.drawEllipse(c, 7.0, 7.0)
+            if not m["fresh"]:                 # an old fix: a grey centre
+                painter.setBrush(QBrush(QColor(STALE_COLOR)))
+                painter.drawEllipse(c, 2.5, 2.5)
             if self.show_labels and m["label"]:
                 path = QPainterPath()
-                path.addText(c + QPointF(9, -7), font, m["label"])
+                path.addText(c + QPointF(11, -7), font, m["label"])
                 painter.strokePath(path, QPen(QColor(255, 255, 255, 230), 3))
-                painter.fillPath(path, QBrush(m["color"].darker(130)))
+                painter.fillPath(path, QBrush((m["color"] if m["fresh"] else QColor(STALE_COLOR)).darker(160)))
 
 
 class _GeofenceItem(_LiveItem):
@@ -1378,17 +1450,20 @@ class MainDock(QgsDockWidget):
         root.addLayout(row)
 
         # ── What to show ──────────────────────────────────────────────────
-        show = QHBoxLayout()
-        show.addWidget(QLabel("Show:"))
+        show = QGridLayout()              # two rows: one is too wide for a narrow panel
+        show.addWidget(QLabel("Show:"), 0, 0)
         self.chk_markers = QCheckBox("Markers")
         self.chk_labels = QCheckBox("Labels")
-        self.chk_tracks = QCheckBox("Tracks")
+        self.chk_tracks = QCheckBox("All tracks")
+        self.chk_tracks.setToolTip("On: every device's track. Off: click a device on the map for its track, "
+                                   "and anywhere else to hide it.")
         self.chk_accuracy = QCheckBox("Accuracy")
         self.chk_geofences = QCheckBox("Geofences")
         self.chk_geofences.setToolTip("Traccar's geofences (areas, lines, circles)")
-        for c in (self.chk_markers, self.chk_labels, self.chk_tracks, self.chk_accuracy, self.chk_geofences):
-            show.addWidget(c)
-        show.addStretch()
+        for i, c in enumerate((self.chk_markers, self.chk_labels, self.chk_tracks,
+                               self.chk_accuracy, self.chk_geofences)):
+            show.addWidget(c, i // 3, 1 + i % 3)
+        show.setColumnStretch(4, 1)
         root.addLayout(show)
 
         # ── Devices | Geofences tabs ──────────────────────────────────────
@@ -1681,7 +1756,11 @@ class MainDock(QgsDockWidget):
                 if col == 0:
                     item.setFlags(item.flags() | _ITEM_CHECKABLE)
                     item.setCheckState(_CHECKED if row["shown"] else _UNCHECKED)
-                    item.setForeground(QColor(row["color"] if row["fresh"] and row["shown"] else "#9E9E9E"))
+                    swatch = QPixmap(12, 12)
+                    swatch.fill(QColor(row["color"]))
+                    item.setIcon(QIcon(swatch))
+                    if not (row["fresh"] and row["shown"]):
+                        item.setForeground(QColor(STALE_COLOR))
                     item.setToolTip(row["tip"])
                 elif col == _MENU_COL:
                     item.setToolTip("Save to file, show only this device…")
@@ -2427,9 +2506,12 @@ Live view</b> you can switch to <b>temporary layers</b> instead (<i>Temp Markers
 styling, or the live view in a print layout (drawn-on-map items appear on screen only). Either way
 they are separate from the layers you save to (e.g. <i>Traccar Positions</i> / <i>Traccar Tracks</i>).
 In both views each
-device has its own colour (grey when its last fix is older than the limit in Settings → Advanced),
-nothing is written to file, and QGIS won't ask to save anything. Switch Markers, Labels, Tracks and
-Accuracy circles on or off in the panel.</p>
+device has its own colour, for its marker and its track (marked grey, but still in its colour, when its
+last fix is older than the limit in Settings → Advanced), nothing is written to file, and QGIS won't
+ask to save anything. Switch Markers, Labels and Accuracy circles on or off in the panel.</p>
+<p><b>All tracks</b> on: every device's track shows. Off: only the track of the device you click on the
+map; click anywhere else to hide it. (Clicks made while editing, measuring or adding to Traccar don't
+count.) Saving is the same either way.</p>
 <h3>The panel</h3>
 <p>The Traccar Live panel docks on the right of the map by default. Drag its title bar to dock it
 elsewhere or tab it with other panels, or click its float button to use it as a separate window; it
@@ -2537,6 +2619,10 @@ class TraccarLive:
         self.loading = False
         self.load_started = 0.0
         self.devices = {}      # dev_id → {name, status}
+        self._colors, self._colors_of = {}, None    # dev_id → colour, and the devices they're for
+        self.selected = None   # with All tracks off: id of the device clicked on the map, whose track shows
+        self._rings = []       # QgsVertexMarkers: the ring round it
+        self._clicks = None    # _ClickWatcher
         self.win = None    # see _compute_window()
         self.tracks = {}      # dev_id → [positions in window], oldest first
         self.latest = {}      # dev_id → latest position
@@ -2564,8 +2650,10 @@ class TraccarLive:
         self._load_gen = 0         # +1 per full load: replies for an older one are ignored
         self._prev = None          # (win, tracks, latest) before a reload: shown again if it fails
         self.reload_pending = False   # a full load failed: Live tries it again instead of an update
-        self.catch_up = None       # {from, ids (None = all)}: fixes missed (failed Live updates, devices a
-        #                            load couldn't get) — fetched by the next good Live update
+        self.catch_up = None       # {from, ids (None = all)}: fixes still to fetch — between the last fix held
+        #                            and a device's new one, missed by failed Live updates, or of devices a
+        #                            load couldn't get
+        self._catch_job = None     # {cu, started, gen}: the catch-up being fetched now
         self.pending_points = []   # points just sent: drawn until a refresh shows the real device
         self._pending_item = None
         self.groups = []           # Traccar groups and calendars, for the send form
@@ -2618,6 +2706,7 @@ class TraccarLive:
         canvas = self.iface.mapCanvas()
         canvas.xyCoordinates.connect(self._on_canvas_move)
         canvas.destinationCrsChanged.connect(self._on_crs_changed)
+        self._clicks = _ClickWatcher(canvas, self._on_map_click)
         # Right-click: the map's menu (Pan, Identify… tools) and a vector layer's menu in the Layers panel
         canvas.contextMenuAboutToShow.connect(self._canvas_menu)
         self.act_layer_send = QAction("📑 Send selected features to Traccar…", mw)
@@ -2655,10 +2744,19 @@ class TraccarLive:
                 sig.disconnect(slot)
             except (TypeError, RuntimeError):
                 pass
+        if self._clicks is not None:
+            self._clicks.remove()
+            self._clicks = None
         if getattr(self, "act_layer_send", None) is not None:
             self.iface.removeCustomActionForLayerType(self.act_layer_send)
             self.act_layer_send = None
         self._remove_overlays()
+        for m in self._rings:
+            try:
+                canvas.scene().removeItem(m)
+            except (RuntimeError, AttributeError):
+                pass
+        self._rings = []
         if self.dock is not None:
             self.dock.save_geometry()
             self.iface.removeDockWidget(self.dock)
@@ -2876,6 +2974,7 @@ class TraccarLive:
         self.win = None
         self.tracks, self.latest, self.marker_pos = {}, {}, {}
         self.status_msg = ""
+        self.selected = None
         self._remove_overlays()
         self.geofences = []
         self._draw_geofences()
@@ -3102,40 +3201,68 @@ class TraccarLive:
             self.api.get("/api/reports/route?%s&from=%s&to=%s" % (
                 "&".join("deviceId=%s" % d for d in batch), q_from, q_to), ok_batch, bad_batch)
 
+    def _note_missed(self, frm, ids):
+        """Fixes to fetch: these devices' (ids; None = every device's) since frm, on top of any noted before."""
+        cu = self.catch_up
+        if cu is not None:
+            frm = min(frm, cu["from"])
+            ids = None if ids is None or cu["ids"] is None else set(ids) | set(cu["ids"])
+        self.catch_up = {"from": frm, "ids": None if ids is None else set(ids)}
+
     def _run_catch_up(self):
-        """After missed Live updates (out of coverage, say) or devices a load couldn't get: fetch their
-        fixes since then and merge them in, so the map and auto-save get the gap without a Refresh."""
-        cu, w, gen = self.catch_up, self.win, self._load_gen
-        if cu is None or w is None or getattr(self, "_catching_up", False):
+        """Fetch the fixes noted in catch_up and merge them in, so the map and auto-save have every fix
+        without a Refresh. One request at a time; one not answered within a minute (the computer slept,
+        say) is made again."""
+        w, gen = self.win, self._load_gen
+        job = self._catch_job
+        if job is not None:
+            if time.time() - job["started"] < CATCH_UP_TIMEOUT:
+                return
+            if job["gen"] == gen:
+                self._note_missed(job["cu"]["from"], job["cu"]["ids"])
+            self._catch_job = None
+        cu = self.catch_up
+        if cu is None or w is None:
             return
         ids = [d for d in self.devices if cu["ids"] is None or d in cu["ids"]]
         now = datetime.now(timezone.utc)
-        self._catching_up = True
+        job = self._catch_job = {"cu": cu, "started": time.time(), "gen": gen}
+        self.catch_up = None                             # (a newer gap noted meanwhile is the next job)
 
         def done(by_dev, failed):
-            self._catching_up = False
+            if self._catch_job is job:
+                self._catch_job = None
             if gen != self._load_gen or self.win is None:
                 return                                   # a new window was loaded meanwhile
+            if failed:
+                self._note_missed(cu["from"], failed)
             w2 = self.win
             tracks = dict(self.tracks)
+            changed = False
             for d, fixes in by_dev.items():
                 merged = {p["_t"]: p for p in tracks.get(d, [])}
+                held = len(merged)
                 for p in fixes:
                     if p["_t"] >= w2["frm"] and (w2["end"] is None or p["_t"] <= w2["end"]):
                         merged.setdefault(p["_t"], p)
+                if len(merged) == held:                  # nothing between: as it usually is
+                    continue
+                changed = True
                 tracks[d] = sorted(merged.values(), key=lambda p: p["_t"])
                 getattr(self, "_auto_track_upto", {}).pop(d, None)    # fixes in the middle: rewrite it
+            if not changed:
+                return
             self.tracks = {k: v for k, v in tracks.items() if v}
-            if self.catch_up is cu:                      # (a newer gap, if any, already covers this one)
-                self.catch_up = {"from": cu["from"], "ids": failed} if failed else None
             self._rebuild()
             self._auto_save()
 
-        self._fetch_fixes(ids, max(cu["from"], w["frm"]), now if w["end"] is None else min(now, w["end"]), done)
+        self._fetch_fixes(ids, min(now, max(cu["from"], w["frm"])), now if w["end"] is None else min(now, w["end"]), done)
 
     def poll_live(self):
-        """Add each device's new fix to its track and move a 'Last …' window on; fetch any gap left by
-        missed updates. A full load that failed is tried again instead."""
+        """Add each device's new fix to its track and move a 'Last …' window on. Traccar's positions are
+        only each device's latest, so then fetch every fix since the last one held: there are others
+        between when the computer was asleep, a device reports faster than Live updates or sends a
+        backlog, or updates failed. A full load that failed is tried again instead."""
         if self.loading:
             return
         if self.win is None or self.reload_pending:
@@ -3149,9 +3276,7 @@ class TraccarLive:
         def fail(msg):
             self._error(msg)
             if self.win is not None:                     # missed: fetch from the last good update next time
-                frm = self.win["to"] - CATCH_UP_MARGIN
-                cu = self.catch_up
-                self.catch_up = {"from": min(frm, cu["from"]) if cu else frm, "ids": None}
+                self._note_missed(self.win["to"] - CATCH_UP_MARGIN, None)
 
         def got_devices(devs):
             self.devices = {d["id"]: {"name": d.get("name") or str(d["id"]),
@@ -3166,17 +3291,20 @@ class TraccarLive:
                 end = w["end"]
                 frm = now - timedelta(minutes=w["trim"]) if w["trim"] else w["frm"]
                 tracks = dict(self.tracks)
-                latest = {}
+                latest, newer = {}, {}                   # newer: device id → the last fix held before this one
                 for p in positions:
                     if not self._prep(p):
                         continue
-                    latest[p["deviceId"]] = p
-                    t = p["_t"]
-                    if t < frm or (end is not None and t > end):
+                    dev_id, t = p["deviceId"], p["_t"]
+                    latest[dev_id] = p
+                    arr = tracks.get(dev_id, [])
+                    if t < frm or (arr and t <= arr[-1]["_t"]):
                         continue
-                    arr = tracks.get(p["deviceId"], [])
-                    if not arr or arr[-1]["_t"] < t:
-                        tracks[p["deviceId"]] = arr + [p]
+                    newer[dev_id] = arr[-1]["_t"] if arr else frm
+                    if end is None or t <= end:
+                        tracks[dev_id] = arr + [p]
+                if newer:
+                    self._note_missed(min(newer.values()), newer)
                 if w["trim"]:
                     tracks = {k: [p for p in v if p["_t"] >= frm] for k, v in tracks.items()}
                     tracks = {k: v for k, v in tracks.items() if v}
@@ -3211,6 +3339,20 @@ class TraccarLive:
     def _name(self, dev_id):
         return self.devices.get(dev_id, {}).get("name") or str(dev_id)
 
+    def _color(self, dev_id):
+        """A device's colour."""
+        if self._colors_of is not self.devices:          # (a new dict with every load and Live update)
+            self._colors_of = self.devices
+            self._colors = _assign_colors({d: info["name"] for d, info in self.devices.items()})
+        return self._colors.get(dev_id) or DEVICE_COLORS[_color_start(dev_id)]
+
+    def _color_by_name(self, name):
+        """The same by name, for a point just sent, which may not be a device yet."""
+        for dev_id, info in self.devices.items():
+            if info["name"] == name:
+                return self._color(dev_id)
+        return DEVICE_COLORS[_color_start(name)]
+
     # ── Rebuild overlay + device list from the loaded data ────────────────
     def _rebuild(self):
         w = self.win
@@ -3235,7 +3377,7 @@ class TraccarLive:
                 "battery": _battery_text(pos),
                 "pos":     pos,
                 "fresh":   self._fresh(pos["_t"]) if pos else False,
-                "color":   _device_color(info["name"]),
+                "color":   self._color(dev_id),
                 "tip":     ("Last fix %s ago" % _age_text(pos["_t"])) if pos else "No position",
                 "location": self.format_location(pos) if pos else "",
             })
@@ -3243,6 +3385,8 @@ class TraccarLive:
         self.device_rows = rows
 
         if w is not None:
+            if self.selected not in self._shown(mp):     # hidden, deleted or not in this window
+                self.selected = None
             self._update_overlays()
         self._ui()
 
@@ -3284,10 +3428,13 @@ class TraccarLive:
         return lyr
 
     def _style_markers(self, lyr):
-        color_expr = QgsProperty.fromExpression("if(\"fresh\" = 1, \"color\", '#9E9E9E')")
         sym = QgsMarkerSymbol.createSimple({"name": "circle", "size": "3.4",
                                             "outline_color": "#ffffff", "outline_width": "0.6"})
-        sym.symbolLayer(0).setDataDefinedProperty(_sl_prop("FillColor"), color_expr)
+        sl = sym.symbolLayer(0)
+        sl.setDataDefinedProperty(_sl_prop("FillColor"), QgsProperty.fromField("color"))
+        # an old fix: a grey edge
+        sl.setDataDefinedProperty(_sl_prop("StrokeColor"), QgsProperty.fromExpression(
+            "if(\"fresh\" = 1, '#FFFFFF', '%s')" % STALE_COLOR))
         if self.cfg["show_accuracy"]:
             acc = QgsSimpleMarkerSymbolLayer()
             acc.setColor(QColor(21, 101, 192, 35))
@@ -3316,20 +3463,23 @@ class TraccarLive:
 
     @staticmethod
     def _style_tracks(lyr):
-        sym = QgsLineSymbol.createSimple({"line_width": "0.7", "capstyle": "round",
+        sym = QgsLineSymbol.createSimple({"line_width": "1.0", "capstyle": "round",
                                           "joinstyle": "round"})
-        sym.symbolLayer(0).setDataDefinedProperty(
-            _sl_prop("StrokeColor"), QgsProperty.fromExpression("if(\"fresh\" = 1, \"color\", '#9E9E9E')"))
-        sym.setOpacity(0.85)
+        sym.symbolLayer(0).setDataDefinedProperty(_sl_prop("StrokeColor"), QgsProperty.fromField("color"))
+        casing = QgsSimpleLineSymbolLayer(CASING, 1.8)
+        casing.setPenCapStyle(_CAP_ROUND)
+        casing.setPenJoinStyle(_JOIN_ROUND)
+        sym.insertSymbolLayer(0, casing)
         lyr.setRenderer(QgsSingleSymbolRenderer(sym))
         lyr.triggerRepaint()
 
     def _apply_visibility(self):
         root = QgsProject.instance().layerTreeRoot()
-        for lid, key in ((self._mk_id, "show_markers"), (self._tk_id, "show_tracks")):
+        for lid, on in ((self._mk_id, self.cfg["show_markers"]),
+                        (self._tk_id, self.cfg["show_tracks"] or self.selected is not None)):
             node = root.findLayer(lid) if lid else None
             if node is not None:
-                node.setItemVisibilityChecked(bool(self.cfg[key]))
+                node.setItemVisibilityChecked(bool(on))
 
     def set_show(self, key, on):
         self.set_cfg(key, bool(on))
@@ -3337,6 +3487,8 @@ class TraccarLive:
             self._draw_geofences()
             if key == "show_geofences":
                 return
+        if key == "show_tracks" or (key == "show_markers" and not on):
+            self.select_device(None)
         if self._item is not None:
             self._apply_item_flags()
             self._item.update()
@@ -3362,6 +3514,85 @@ class TraccarLive:
             self._update_layers()
         else:
             self._update_canvas()
+        self._draw_ring()
+
+    # ── The device clicked on the map (All tracks off) ────────────────────
+    def _drawn(self, tracks):
+        """The tracks to draw: all of them, or with All tracks off just the clicked device's."""
+        if self.cfg["show_tracks"]:
+            return tracks
+        return {d: v for d, v in tracks.items() if d == self.selected}
+
+    def select_device(self, dev_id):
+        """Show this device's track; None, or the same device again: none."""
+        self.selected = None if dev_id == self.selected else dev_id
+        if self.win is not None:
+            self._update_overlays()
+            self._apply_visibility()
+
+    def _device_at(self, x, y):
+        """The device whose marker is nearest canvas pixel (x, y), within CLICK_PX, else None."""
+        if self.win is None or not self.cfg["show_markers"]:
+            return None
+        canvas, tr = self._to_canvas()
+        m2p = canvas.getCoordinateTransform()
+        best_d, best = float(CLICK_PX), None
+        for dev_id, p in self._overlay_data()[1].items():
+            try:
+                q = m2p.transform(tr.transform(QgsPointXY(p["longitude"], p["latitude"])))
+            except QgsCsException:
+                continue
+            d = math.hypot(q.x() - x, q.y() - y)
+            if d <= best_d:
+                best_d, best = d, dev_id
+        return best
+
+    def _clicks_taken(self):
+        """Clicks are for the map tool in use: adding to Traccar, editing or measuring."""
+        tool = self.iface.mapCanvas().mapTool()
+        if tool is None:
+            return False
+        action = tool.action()
+        return (any(tool is t for t in self._tools.values()) or bool(tool.flags() & _TOOL_EDIT)
+                or (action is not None and action.objectName().startswith("mActionMeasure")))
+
+    def _on_map_click(self, x, y):
+        """With All tracks off: a click on a device shows its track; on it again, or anywhere else, hides it."""
+        try:
+            if self.cfg["show_tracks"] or self._clicks_taken():
+                return
+            dev_id = self._device_at(x, y)
+            if dev_id is not None or self.selected is not None:
+                self.select_device(dev_id)
+        except Exception as exc:          # never break the map's own mouse handling
+            self._log("Could not show the track: %s" % exc, _MSG_WARN)
+
+    def _draw_ring(self):
+        """The yellow ring round the clicked device, where it's shown now."""
+        pos = None
+        if self.selected is not None and self.win is not None and self.cfg["show_markers"]:
+            pos = self._overlay_data()[1].get(self.selected)
+        if pos is None:
+            for m in self._rings:
+                m.hide()
+            return
+        canvas, tr = self._to_canvas()
+        if not self._rings:
+            for color, width in ((CASING, 6), (QColor(SELECT_COLOR), 4)):
+                m = QgsVertexMarker(canvas)
+                m.setIconType(_e(QgsVertexMarker, "IconType", "ICON_CIRCLE"))
+                m.setIconSize(32)
+                m.setColor(color)
+                m.setPenWidth(width)
+                m.setZValue(48)                          # under the live view (50)
+                self._rings.append(m)
+        try:
+            pt = tr.transform(QgsPointXY(pos["longitude"], pos["latitude"]))
+        except QgsCsException:
+            return
+        for m in self._rings:
+            m.setCenter(pt)
+            m.show()
 
     # ── Playback ──────────────────────────────────────────────────────────
     def play_range(self):
@@ -3462,7 +3693,7 @@ class TraccarLive:
         return out_tracks, out_markers
 
     def _overlay_fresh(self, t):
-        """Colour (not grey) on the map: always in playback, where 'stale' means nothing."""
+        """Not marked as old (grey centre) on the map: always in playback, where 'stale' means nothing."""
         return self.play_t is not None or self._fresh(t)
 
     # ── Drawn on the map ──────────────────────────────────────────────────
@@ -3470,7 +3701,6 @@ class TraccarLive:
         it = self._item
         it.show_markers = bool(self.cfg["show_markers"])
         it.show_labels = bool(self.cfg["show_labels"])
-        it.show_tracks = bool(self.cfg["show_tracks"])
         it.show_accuracy = bool(self.cfg["show_accuracy"])
 
     def _marker_tip(self, dev_id, p):
@@ -3486,6 +3716,8 @@ class TraccarLive:
         loc = self.format_location(p)
         if loc:
             tip += "\n%s:  %s" % (self.coord_label(), loc)
+        if not self.cfg["show_tracks"]:
+            tip += "\nClick to hide its track" if dev_id == self.selected else "\nClick for its track"
         return tip
 
     def _update_canvas(self):
@@ -3517,12 +3749,12 @@ class TraccarLive:
         try:
             full = self._shown(self.tracks)
             if self.play_t is not None:          # the whole track, faint, under the part played
-                for dev_id, pts in full.items():
+                for dev_id, pts in self._drawn(full).items():
                     if len(pts) >= 2:
-                        col = QColor(_device_color(self._name(dev_id)))
+                        col = QColor(self._color(dev_id))
                         col.setAlpha(70)
                         tracks.append((col, QPolygonF(full_line(dev_id, pts))))
-            for dev_id, pts in trk.items():
+            for dev_id, pts in self._drawn(trk).items():
                 if len(pts) < 2:
                     continue
                 # The fixes played so far are the start of the full track: draw exactly those
@@ -3534,9 +3766,7 @@ class TraccarLive:
                 if moving:
                     q = T(pts[-1]["longitude"], pts[-1]["latitude"])
                     verts = verts + [QPointF(q.x(), q.y())]
-                col = QColor(_device_color(self._name(dev_id)) if self._overlay_fresh(pts[-1]["_t"]) else "#9E9E9E")
-                col.setAlpha(215)
-                tracks.append((col, QPolygonF(verts)))
+                tracks.append((QColor(self._color(dev_id)), QPolygonF(verts)))
             for dev_id, p in mk.items():
                 acc = float(p.get("accuracy") or 0)
                 acc_pt = None
@@ -3546,7 +3776,7 @@ class TraccarLive:
                 name = self._name(dev_id)
                 markers.append({
                     "pt": T(p["longitude"], p["latitude"]), "acc_pt": acc_pt,
-                    "color": QColor(_device_color(name) if self._overlay_fresh(p["_t"]) else "#9E9E9E"),
+                    "color": QColor(self._color(dev_id)), "fresh": self._overlay_fresh(p["_t"]),
                     "label": name, "tip": self._marker_tip(dev_id, p)})
         except Exception as exc:          # e.g. a map CRS that can't take these points
             self._log("Could not draw the live view: %s" % exc, _MSG_WARN)
@@ -3584,6 +3814,7 @@ class TraccarLive:
     def _on_crs_changed(self):
         if self._item is not None and self.win is not None:
             self._update_canvas()
+        self._draw_ring()
         if self._gf_item is not None:
             self._draw_geofences()
         if self._pending_item is not None:
@@ -3602,7 +3833,7 @@ class TraccarLive:
             f.setAttributes([dev_id, name, _qdt(p["_t"]), _local_text(p["_t"]),
                              round((p.get("speed") or 0) * 1.852, 1), attrs.get("batteryLevel"),
                              p.get("accuracy") or 0.0, 1 if self._overlay_fresh(p["_t"]) else 0,
-                             _device_color(name)])
+                             self._color(dev_id)])
             feats.append(f)
         mk.dataProvider().truncate()
         mk.dataProvider().addFeatures(feats)
@@ -3611,7 +3842,7 @@ class TraccarLive:
 
         tk = self._overlay("tracks")
         feats = []
-        for dev_id, pts in trk.items():
+        for dev_id, pts in self._drawn(trk).items():
             if len(pts) < 2:
                 continue
             line = QgsLineString([p["longitude"] for p in pts], [p["latitude"] for p in pts],
@@ -3622,7 +3853,7 @@ class TraccarLive:
             f.setGeometry(QgsGeometry(line))
             f.setAttributes([dev_id, name, len(pts), _local_text(pts[0]["_t"]),
                              _local_text(pts[-1]["_t"]), 1 if self._overlay_fresh(pts[-1]["_t"]) else 0,
-                             _device_color(name)])
+                             self._color(dev_id)])
             feats.append(f)
         tk.dataProvider().truncate()
         tk.dataProvider().addFeatures(feats)
@@ -3630,6 +3861,8 @@ class TraccarLive:
         tk.triggerRepaint()
 
     def _remove_overlays(self):
+        for m in self._rings:
+            m.hide()
         if self._item is not None:
             try:
                 self._item.scene().removeItem(self._item)
@@ -4145,7 +4378,7 @@ class TraccarLive:
                 pt = tr.transform(QgsPointXY(m["lon"], m["lat"]))
             except QgsCsException:
                 continue
-            pts.append({"pt": pt, "label": "%s (sending…)" % m["name"], "color": _device_color(m["name"])})
+            pts.append({"pt": pt, "label": "%s (sending…)" % m["name"], "color": self._color_by_name(m["name"])})
         self._pending_item.points = pts
         self._pending_item.updatePosition()
         self._pending_item.update()

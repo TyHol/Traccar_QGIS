@@ -376,6 +376,86 @@ def t02b_drawn_on_map_by_default():
     plugin.set_show("show_accuracy", False)
 
 
+def click(x, y, dx=0):
+    """A left click on the map at canvas pixel (x, y); dx: dragged that far."""
+    from qgis.PyQt.QtCore import QPoint, Qt
+    from qgis.PyQt.QtTest import QTest
+    vp, left = IFACE.mapCanvas().viewport(), mod._e(Qt, "MouseButton", "LeftButton")
+    none = mod._e(Qt, "KeyboardModifier", "NoModifier")
+    QTest.mousePress(vp, left, none, QPoint(int(round(x)), int(round(y))))
+    QTest.mouseRelease(vp, left, none, QPoint(int(round(x + dx)), int(round(y))))
+    wait(lambda: False, 0.1)
+
+
+@test
+def t02b2_click_for_track():
+    canvas, item = IFACE.mapCanvas(), plugin._item
+    ring = lambda: len(plugin._rings) == 2 and all(m.isVisible() for m in plugin._rings)  # noqa: E731
+
+    def at(name):
+        m = [mm for mm in item.markers if mm["label"] == name][0]
+        return canvas.getCoordinateTransform().transform(m["pt"])
+    old = canvas.mapTool()
+    canvas.unsetMapTool(old) if old is not None else None
+    q = at("Phone A")
+    click(q.x(), q.y())
+    check("All tracks on (default): a click changes nothing", plugin.selected is None and len(item.tracks) == 1)
+    plugin.dock.chk_tracks.setChecked(False)
+    check("'All tracks' off: no tracks until a device is clicked", plugin.dock.chk_tracks.text() == "All tracks"
+          and plugin.cfg["show_tracks"] is False and not item.tracks and not ring())
+    check("the tooltip says so", "Click for its track" in plugin.marker_tip_at(q.x(), q.y()))
+    click(q.x() + 3, q.y() - 2)
+    check("click a device: its track and a ring", plugin.selected == 1 and len(item.tracks) == 1 and ring()
+          and item.tracks[0][0].name().upper() == "#1166FF", plugin.selected)
+    plugin.poll_live()
+    wait(lambda: False, 1)
+    check("a Live update keeps it", plugin.selected == 1 and len(item.tracks) == 1 and ring())
+    click(5, 5, dx=80)
+    check("dragging the map keeps it", plugin.selected == 1)
+    click(5, 5)
+    check("click anywhere else: track and ring go", plugin.selected is None and not item.tracks and not ring())
+    click(q.x(), q.y())
+    click(q.x(), q.y())
+    check("click the device again: they go too", plugin.selected is None and not item.tracks)
+    # Van 3: an old fix, no track in this window
+    v = at("Van 3")
+    click(v.x(), v.y())
+    check("a device without a track in the window: the ring only", plugin.selected == 2 and not item.tracks and ring())
+    van = [m for m in item.markers if m["label"] == "Van 3"][0]
+    check("an old fix keeps its device's colour", van["color"].name().upper() == "#AA00CC" and not van["fresh"])
+    q = at("Phone A")
+    click(q.x(), q.y())
+    check("click another device: switches to it", plugin.selected == 1 and len(item.tracks) == 1)
+    # clicks that are for the map tool
+    class Edit(mod.QgsMapTool):
+        def flags(self):
+            return mod._TOOL_EDIT
+    tool = Edit(canvas)
+    canvas.setMapTool(tool)
+    click(5, 5)
+    check("clicks while editing don't hide it", plugin.selected == 1)
+    canvas.unsetMapTool(tool)
+    plugin.start_tool("area")
+    click(5, 5)
+    check("…nor while adding to Traccar", plugin.selected == 1)
+    canvas.unsetMapTool(canvas.mapTool())
+    plugin.set_device_shown(1, False) if hasattr(plugin, "set_device_shown") else plugin.hide_all()
+    check("hiding the device deselects it", plugin.selected is None and not ring())
+    plugin.show_all()
+    plugin.select_device(1)
+    plugin.set_live_view("layers")
+    tkl = QgsProject.instance().mapLayer(plugin._tk_id)
+    node = QgsProject.instance().layerTreeRoot().findLayer(plugin._tk_id)
+    check("temporary layers: just its track", tkl.featureCount() == 1 and node.itemVisibilityChecked() and ring())
+    plugin.select_device(None)
+    check("…and none once it's deselected", tkl.featureCount() == 0)
+    plugin.set_live_view("canvas")
+    n = len(plugin.tracks[1])
+    plugin.dock.chk_tracks.setChecked(True)
+    check("'All tracks' on again: every track; nothing was unloaded", len(plugin._item.tracks) == 1
+          and plugin.cfg["show_tracks"] is True and len(plugin.tracks[1]) == n and n > 200)
+
+
 @test
 def t02c_switch_to_layers():
     plugin.set_live_view("layers")
@@ -598,6 +678,20 @@ def t14_from_feature_with_tag():
     last = sorted(feats(trk), key=lambda x: x.id())[-1]
     check("saved track tagged INC-7", last["tag"] == "INC-7", last["tag"])
     plugin.cfg.update(tag_enabled=False, tag_from_feature=False)
+
+
+@test
+def t14b_device_colours():
+    three = mod._assign_colors({1: "Phone A", 2: "Van 3", 3: "Spare"})
+    check("device colours match the QField plugin", list(three.values()) == ["#1166FF", "#AA00CC", "#00CC22"], three)
+    teams = {7 * n: "Team %d" % n for n in range(1, 17)}
+    cols = mod._assign_colors(teams)
+    after = mod._assign_colors({**teams, 1000: "Late"})
+    check("16 devices: 16 different colours; one added later changes none of them",
+          len(set(cols.values())) == 16 and all(after[d] == c for d, c in cols.items()), cols)
+    load(180)
+    rows = {r["name"]: r["color"] for r in plugin.device_rows}
+    check("the device list uses them", rows.get("Phone A") == "#1166FF" and len(set(rows.values())) == len(rows), rows)
 
 
 @test
@@ -1411,6 +1505,36 @@ def t16j_outage_keeps_tracks_and_catches_up():
         plugin.poll_live()
         check("…and the track is rewritten with it once the back-off allows",
               wait(lambda: n_pts1() == [len(plugin.tracks[1])]), (n_pts1(), len(plugin.tracks[1])))
+        # ── no update failed (the computer slept, or fixes faster than Live): the next one gets them all ──
+        routes = lambda: len([r for r in REQUESTS if "/api/reports/route" in r])  # noqa: E731
+        load(180)
+        n_saved, n_before = pts.featureCount(), len(plugin.tracks[1])
+        t0, last = plugin.tracks[1][-1]["_t"], POS[1][-1]
+        wait(lambda: datetime.now(timezone.utc) > t0 + timedelta(seconds=6), 10)
+        more = [t0 + timedelta(seconds=1 + k) for k in range(5)]
+        for k, t in enumerate(more):
+            POS[1].append(_fix(1, t, last["longitude"] + 0.001 * (k + 1), last["latitude"], 8000 + k))
+        plugin.poll_live()
+        check("asleep, then one Live update: every fix since, not just the latest",
+              wait(lambda: len(plugin.tracks[1]) == n_before + 5) and plugin.catch_up is None
+              and plugin.tracks[1] == sorted(plugin.tracks[1], key=lambda p: p["_t"]),
+              (len(plugin.tracks[1]), n_before))
+        check("…and auto-saved, once each", wait(lambda: pts.featureCount() == n_saved + 5),
+              (pts.featureCount(), n_saved))
+        n_routes, updated = routes(), plugin.tracks
+        plugin.poll_live()
+        wait(lambda: plugin.tracks is not updated, 5)
+        wait(lambda: False, 1)
+        check("a Live update with no new fix asks for nothing more", routes() == n_routes, (routes(), n_routes))
+        # a catch-up that's never answered (the computer slept) doesn't block the next one
+        plugin._catch_job = {"cu": {"from": t0, "ids": {1}}, "started": time.time() - 61, "gen": plugin._load_gen}
+        wait(lambda: datetime.now(timezone.utc) > t0 + timedelta(seconds=9), 10)
+        for k in range(2):
+            POS[1].append(_fix(1, t0 + timedelta(seconds=7 + k), last["longitude"], last["latitude"], 8100 + k))
+        plugin.poll_live()
+        check("a catch-up never answered is made again after a minute",
+              wait(lambda: len(plugin.tracks[1]) == n_before + 7 and plugin._catch_job is None),
+              (len(plugin.tracks[1]), n_before))
     finally:
         DOWN.update(all=False, route=False, devices=set())
         del POS[1][n_pos:]

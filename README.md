@@ -111,7 +111,9 @@ Choose in **Settings… → Advanced → Live view**:
 | Plugin's own style | Restyle in Layer Properties |
 | Screen only | Shows in print layouts and exports |
 
-Either way: each device has its own colour, grey when its last fix is older than the limit (10 min by default); **Show** switches Markers, Labels, Tracks and Accuracy circles; nothing is written to file and QGIS never asks to save anything.
+Either way: each device has its own colour, for its marker and its track, marked grey (but still in its colour) when its last fix is older than the limit (10 min by default); **Show** switches Markers, Labels and Accuracy circles; nothing is written to file and QGIS never asks to save anything.
+
+**All tracks** on: every device's track shows. Off: only the track of the device you click on the map; click anywhere else to hide it. (Clicks made while editing, measuring or adding to Traccar don't count.) Saving is the same either way.
 
 ### Saving
 | Button | Option (Settings… → Layers) | Adds |

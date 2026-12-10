@@ -22,7 +22,20 @@
 - **A load that fails keeps what was there.** A Refresh or new time window while offline shows the
   previous window again (not an empty map), and Live tries the load again. A device whose part of a load
   fails keeps its track (the part inside the window) and is fetched again with the next Live update.
-- Tests: 235 checks.
+- **Live tracks keep all their detail.** A Live update asked Traccar only for each device's latest fix, so
+  anything sent between two updates — while the computer was asleep, from a device that reports faster than
+  Live updates, or in a backlog sent after it lost signal — was left out of the track (and auto-save)
+  until Refresh. Now, when a device has a new fix, Live fetches every fix since the last one it had.
+- **A different colour for each device**: 16 colours that are easy to tell apart, repeating only with more
+  devices than that. Before, the colour came from the name alone, so two devices could look alike. The
+  QField plugin uses the same colours.
+- **All tracks** (was *Tracks*): on, every device's track shows, as before; off, only the track of the
+  device you click on the map, with a yellow ring round it. Click anywhere else, or the device again, to
+  hide it. Clicks made while editing, measuring or adding to Traccar don't count.
+- **Tracks are easier to see**: thicker, with a dark edge, as in the QField plugin.
+- **An old fix keeps its device's colour**, on its track too: the marker gets a grey centre (a grey edge in
+  temporary layers) instead of turning grey all over. The device list shows each colour as a square.
+- Tests: 259 checks.
 
 ## v0.4.2 — Save geofences, safer sending, Live by default
 
