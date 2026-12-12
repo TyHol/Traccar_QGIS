@@ -1,6 +1,8 @@
 # Traccar Live (QGIS) — Changes
 
-## v0.4.3 — Works out of coverage, keeps every fix, click a device for its track
+## v0.8.0 — Works out of coverage, keeps every fix, click a device for its track
+
+Numbered to match the QField plugin (there was no 0.4.3 release).
 
 - **Auto-save catches up when the time window gets wider.** Each fix not yet in the positions layer is
   saved (matched by device and fix time), so widening e.g. 1 h → 3 h saves the earlier fixes too, and
