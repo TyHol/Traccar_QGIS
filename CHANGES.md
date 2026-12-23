@@ -1,5 +1,19 @@
 # Traccar Live (QGIS) — Changes
 
+## v0.9.0 — Export tracks to a file
+
+Numbered to match the QField plugin's 0.9.0, which added the same export.
+
+- **Save tracks → Export to a file…** Clicking *Save tracks* now offers *Save to <layer>* (as before) or
+  *Export to a file…*: tick the tracks you want (every device with fixes in the window, ticked as in the
+  device list), choose **GPX, KML, GeoJSON, CSV** (one row per fix) or **GeoPackage**, then where to save
+  it. Files use the layers' field names, plus `color` and the session tag, as the QField plugin's export
+  does. The file type is remembered; the name starts as `tracks_` + the window's end, after the tag.
+- **Save to file (one device): the CSV now has the positions layer's field names** — adding `status`,
+  `fetched_at` and the tag — the same as Export.
+- Saving and exporting take their field values from the same helpers, so layers and files stay in step.
+  Tests: 284 checks.
+
 ## v0.8.0 — Works out of coverage, keeps every fix, click a device for its track
 
 Numbered to match the QField plugin (there was no 0.4.3 release).

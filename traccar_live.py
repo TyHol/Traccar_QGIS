@@ -18,6 +18,9 @@ works in both.
   Save         — positions layer (latest fix, or every fix in the window) and
                  tracks layer (add a new line per device, or keep only the most
                  recent).
+  Export       — Save tracks → Export to a file: the ticked devices' tracks in
+                 one GPX, KML, GeoJSON, CSV or GeoPackage file, with the
+                 layers' field names (as the QField plugin's export).
   Per device   — tick to show / hide on the map; save one device to a GPX,
                  GeoPackage or CSV file, or to the layers; copy its location
                  (lat/long, project / custom CRS, Irish / UK grid, what3words,
@@ -38,6 +41,7 @@ import os
 import base64
 import bisect
 import hashlib
+import io
 import re
 import string
 import time
@@ -58,7 +62,7 @@ from qgis.PyQt.QtWidgets import (
     QRadioButton, QButtonGroup, QPushButton, QDialogButtonBox, QTabWidget,
     QWidget, QGroupBox, QTableWidget, QTableWidgetItem, QHeaderView,
     QAbstractItemView, QFileDialog, QMessageBox, QTextBrowser, QToolButton, QToolTip,
-    QMenu, QScrollArea, QFrame, QSlider, QColorDialog, QCompleter,
+    QMenu, QScrollArea, QFrame, QSlider, QColorDialog, QCompleter, QListWidget, QListWidgetItem,
 )
 from qgis.core import (
     Qgis, QgsApplication, QgsAuthMethodConfig, QgsProject, QgsVectorLayer, QgsFeature,
@@ -150,6 +154,7 @@ _CHECKED = _e(Qt, "CheckState", "Checked")
 _UNCHECKED = _e(Qt, "CheckState", "Unchecked")
 _PARTIAL = _e(Qt, "CheckState", "PartiallyChecked")
 _ITEM_CHECKABLE = _e(Qt, "ItemFlag", "ItemIsUserCheckable")
+_USER_ROLE = _e(Qt, "ItemDataRole", "UserRole")
 _CUSTOM_MENU = _e(Qt, "ContextMenuPolicy", "CustomContextMenu")
 _NO_FRAME = _e(QFrame, "Shape", "NoFrame")
 DOCK_AREAS = {"left": _e(Qt, "DockWidgetArea", "LeftDockWidgetArea"),
@@ -381,6 +386,31 @@ def _span_text(a, b):
     if la.date() == lb.date():
         return la.strftime("%d %b %H:%M") + " – " + lb.strftime("%H:%M")
     return la.strftime("%d %b %H:%M") + " – " + lb.strftime("%d %b %H:%M")
+
+
+def _fixes_text(tr):
+    """'241 fixes  ·  09:09 – 11:09': a device's fixes in the window (Export list, file descriptions)."""
+    if not tr:
+        return "no fixes in window"
+    return "%d fix%s  ·  %s" % (len(tr), "" if len(tr) == 1 else "es",
+                               _span_text(tr[0]["_t"], tr[-1]["_t"]) if len(tr) > 1 else _fmt_local(tr[0]["_t"]))
+
+
+def _num(v, places):
+    """A number as text with at most `places` decimals, never in exponent form (5e-8 → '0.0000001')."""
+    s = "%.*f" % (places, float(v or 0))
+    if "." in s:
+        s = s.rstrip("0").rstrip(".")
+    return "0" if s == "-0" else s
+
+
+def _file_values(vals):
+    """Field values for a file: times as ISO 8601 UTC text."""
+    return {k: (_iso(v) if isinstance(v, datetime) else v) for k, v in vals.items()}
+
+
+def _safe_file_name(s):
+    return re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", str(s)).strip()
 
 
 def _age_text(dt):
@@ -1599,6 +1629,10 @@ class MainDock(QgsDockWidget):
         for b in (self.save_pos_btn, self.save_trk_btn):
             b.setToolTip("Save the devices shown (ticked) to the layer chosen in Settings → Layers")
             save.addWidget(b)
+        self.save_trk_btn.setToolTip("Save the devices shown (ticked) to the tracks layer, or export tracks "
+                                     "to a file (GPX, KML, GeoJSON, CSV, GeoPackage)")
+        self.save_trk_menu = QMenu(self.save_trk_btn)          # Save to <layer> / Export to a file…
+        self.save_trk_btn.setMenu(self.save_trk_menu)
         self.save_gf_btn = QPushButton("⬡  Save geofences")
         self.save_gf_btn.setToolTip("Save Traccar's geofences to the layers chosen in Settings → Layers "
                                     "(each one replaced by its geofence_id)")
@@ -1672,7 +1706,7 @@ class MainDock(QgsDockWidget):
         self.devices_lbl.clicked.connect(
             lambda: self.p.hide_all() if all(r["shown"] for r in self._rows) else self.p.show_all())
         self.save_pos_btn.clicked.connect(lambda: self.p.save_positions())
-        self.save_trk_btn.clicked.connect(lambda: self.p.save_tracks())
+        self.save_trk_menu.aboutToShow.connect(self._fill_save_tracks_menu)
         self.save_gf_btn.clicked.connect(lambda: self.p.save_geofences())
         self.saves_to_lbl.linkActivated.connect(lambda _l: self.p.open_settings(1))
         self.settings_btn.clicked.connect(lambda: self.p.open_settings(0))
@@ -1900,6 +1934,14 @@ class MainDock(QgsDockWidget):
         menu.exec(QCursor.pos())
         menu.deleteLater()
 
+    def _fill_save_tracks_menu(self):
+        m = self.save_trk_menu
+        m.clear()
+        lyr = self.p.tracks_layer()
+        m.addAction("Save to %s" % lyr.name() if lyr is not None else "Save to a layer…",
+                    lambda: self.p.save_tracks())
+        m.addAction("Export to a file…", self.p.open_track_export)
+
     def _fill_geofence_menu(self):
         m, p = self.gf_menu, self.p
         m.clear()
@@ -2065,6 +2107,105 @@ class MainDock(QgsDockWidget):
 # ════════════════════════════════════════════════════════════════════════════
 #  Settings (tabs: Connection, Layers, Tag, Advanced)
 # ════════════════════════════════════════════════════════════════════════════
+
+
+# (name, extensions, file-dialog filter, hint) — Save tracks → Export to a file
+TRACK_EXPORT_FORMATS = (
+    ("GPX", (".gpx",), "GPX (*.gpx)",
+     "For GPS apps and devices: one track per device, each fix with its time and altitude."),
+    ("KML", (".kml",), "KML (*.kml)",
+     "For Google Earth: one line per device, in its colour, with its details."),
+    ("GeoJSON", (".geojson", ".json"), "GeoJSON (*.geojson *.json)",
+     "For QGIS and web maps: one line per device (with altitude), with the same fields as the tracks "
+     "layer — device_id, name, start_time, last_update, n_points …"),
+    ("CSV", (".csv",), "CSV (*.csv)",
+     "One row per fix: latitude, longitude and the same fields as the positions layer — fix_time, "
+     "speed_kmh, battery … Opens in Excel, Google Sheets and QGIS."),
+    ("GeoPackage", (".gpkg",), "GeoPackage (*.gpkg)",
+     "Every fix and one line per device, in the same two tables as the layers "
+     "(traccar_points, traccar_tracks)."),
+)
+
+
+def _track_export_format(name):
+    return next((f for f in TRACK_EXPORT_FORMATS if f[0] == name), TRACK_EXPORT_FORMATS[0])
+
+
+class ExportTracksDialog(QDialog):
+    """Save tracks → Export to a file: tick the tracks and choose the file type.
+    rows: [{id, name, color, line, checked}]. ids() and fmt() after exec()."""
+
+    def __init__(self, rows, fmt, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Traccar Live – Export tracks")
+        lay = QVBoxLayout(self)
+        head = QLabel("Export tracks to a file")
+        head.setStyleSheet("font-weight:bold;font-size:14px;")
+        lay.addWidget(head)
+        lay.addWidget(_hint("Every device with fixes in the time window, ticked as in the device list. "
+                            "Nothing is written to your layers."))
+        sel = QHBoxLayout()
+        sel.addWidget(QLabel("Tracks:"))
+        sel.addStretch()
+        for label, state in (("All", _CHECKED), ("None", _UNCHECKED)):
+            b = QPushButton(label)
+            b.clicked.connect(lambda _c=False, s=state: self._tick_all(s))
+            sel.addWidget(b)
+        lay.addLayout(sel)
+        self.list = QListWidget()
+        for r in rows:
+            pm = QPixmap(14, 14)
+            pm.fill(QColor(r["color"]))
+            it = QListWidgetItem(QIcon(pm), "%s   —   %s" % (r["name"], r["line"]))
+            it.setData(_USER_ROLE, r["id"])
+            it.setFlags(it.flags() | _ITEM_CHECKABLE)
+            it.setCheckState(_CHECKED if r["checked"] else _UNCHECKED)
+            self.list.addItem(it)
+        lay.addWidget(self.list)
+        form = QFormLayout()
+        self.fmt_box = QComboBox()
+        for f in TRACK_EXPORT_FORMATS:
+            self.fmt_box.addItem(f[0], f[0])
+        self.fmt_box.setCurrentIndex(max(0, self.fmt_box.findData(fmt)))
+        form.addRow("File type:", self.fmt_box)
+        lay.addLayout(form)
+        self.fmt_hint = _hint("")
+        lay.addWidget(self.fmt_hint)
+        self.fmt_box.currentIndexChanged.connect(self._show_hint)
+        self._show_hint()
+        self.status = QLabel()
+        self.status.setStyleSheet("color:#B00020;")
+        lay.addWidget(self.status)
+        bb = QDialogButtonBox(_BTN_CANCEL)
+        go = bb.addButton("Export…", _e(QDialogButtonBox, "ButtonRole", "AcceptRole"))
+        go.setDefault(True)
+        bb.accepted.connect(self._accept)
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+
+    def _items(self):
+        return [self.list.item(i) for i in range(self.list.count())]
+
+    def _tick_all(self, state):
+        for it in self._items():
+            it.setCheckState(state)
+
+    def _show_hint(self, *_a):
+        self.fmt_hint.setText(_track_export_format(self.fmt())[3])
+
+    def ids(self):
+        """Traccar ids of the ticked tracks."""
+        return [it.data(_USER_ROLE) for it in self._items() if it.checkState() == _CHECKED]
+
+    def fmt(self):
+        return self.fmt_box.currentData() or TRACK_EXPORT_FORMATS[0][0]
+
+    def _accept(self):
+        if not self.ids():
+            self.status.setText("Tick at least one track.")
+            return
+        self.accept()
+
 
 class SettingsDialog(QDialog):
     def __init__(self, plugin, parent, tab=0):
@@ -2469,7 +2610,8 @@ Settings → Incident).</li>
 <li><b>Double-click</b> a device to centre the map on it.</li>
 <li><b>⋯</b> (or right-click) for: <i>Show only this device</i>, <i>Show all devices</i>,
 <b>Save to file</b> — GPX (a track of the fixes in the window, with times and altitude, plus a waypoint
-at the last fix), GeoPackage (the same two tables as below) or CSV (one row per fix) — and saving just
+at the last fix), GeoPackage (the same two tables as below) or CSV (one row per fix, with the positions layer's field names) — and
+saving just
 this device to your positions / tracks layers.</li>
 <li><b>Copy location</b> (in the ⋯ menu) puts the device's position on the clipboard as Lat / Long,
 Project CRS, a Custom CRS, Irish Grid (<i>O 15904 34671</i>), UK Grid (<i>NS 45140 72887</i>),
@@ -2519,8 +2661,9 @@ opens where you left it. The <b>Traccar Live</b> toolbar button shows and hides 
 <h3>Saving</h3>
 <p>The Save buttons save the devices shown (ticked) in the list.<br>
 <b>📍 Save positions</b> adds a point per device — its latest fix, or every fix in the window.<br>
-<b>〰 Save tracks</b> adds one line per device for the window (Z = altitude, M = time), or replaces
-that device's earlier track if <i>Keep only the most recent</i> is chosen.<br>
+<b>〰 Save tracks</b> asks first: <b>Save to <i>layer</i></b> adds one line per device for the window
+(Z = altitude, M = time), or replaces that device's earlier track if <i>Keep only the most recent</i> is
+chosen; <b>Export to a file…</b> writes the tracks to a file instead (see <i>Exporting tracks</i>).<br>
 Fields are filled by name; fields your layer doesn't have are skipped. The device name can also
 go into any text field (e.g. <i>title</i>). If the layer is already being edited, the features are
 added to that edit session for you to save.<br>
@@ -2532,6 +2675,22 @@ geofence_id.<br>
 new: each device's fixes not yet in the layer (a wider time window saves the earlier ones too), its
 track (kept to the most recent one) and geofences that changed.
 <i>New GeoPackage…</i> creates all four layers.</p>
+<h3>Exporting tracks</h3>
+<p><b>〰 Save tracks → Export to a file…</b> writes tracks to a file instead of a layer (nothing is
+written to your layers). Tick the tracks — every device with fixes in the time window is listed, ticked as
+in the device list — choose the file type (remembered), then where to save it. The file name starts as
+<i>tracks_</i> + the window's end date and time, after the session tag if there is one.</p>
+<ul>
+<li><b>GPX</b> — one track per device, each fix with its time and altitude; for GPS apps and devices.</li>
+<li><b>KML</b> — one line per device in its colour, with the track's fields; for Google Earth.</li>
+<li><b>GeoJSON</b> — one line per device (with altitude) and the track's fields; for QGIS and web maps.</li>
+<li><b>CSV</b> — one row per fix: latitude, longitude and the positions layer's fields (UTF-8 with a
+byte-order mark, so Excel shows accented names correctly).</li>
+<li><b>GeoPackage</b> — every fix and one line per device, in the same two tables as
+<i>New GeoPackage…</i>.</li>
+</ul>
+<p>Files use the same field names as the layers, plus <i>color</i> and the session tag if one is set
+(Settings → Incident), as the QField plugin's exports do. All are in WGS 84.</p>
 <h3>Times</h3>
 <p>Times here are local, including summer time. Date/time fields are stored in UTC (QGIS shows them
 as UTC); the optional text fields <i>fix_local</i>, <i>start_local</i> and <i>last_local</i> hold the
@@ -4979,18 +5138,10 @@ class TraccarLive:
             fh.write("\n".join(out) + "\n")
 
     def _export_csv(self, dev_id, path, fixes):
-        """One row per fix; utf-8 with BOM so Excel reads accented names."""
-        name = self._name(dev_id)
+        """One row per fix with the positions layer's field names (as Export to a file); utf-8 with BOM
+        so Excel reads accented names."""
         with open(path, "w", newline="", encoding="utf-8-sig") as fh:
-            w = csv.writer(fh)
-            w.writerow(["device_id", "name", "fix_time", "fix_local", "latitude", "longitude",
-                        "altitude_m", "speed_kmh", "course", "accuracy_m", "battery", "motion", "address"])
-            for p in fixes:
-                attrs = p.get("attributes") or {}
-                w.writerow([dev_id, name, _iso(p["_t"]), _local_text(p["_t"]), p["latitude"], p["longitude"],
-                            p.get("altitude") or 0, round((p.get("speed") or 0) * 1.852, 1),
-                            p.get("course") or 0, p.get("accuracy") or 0, attrs.get("batteryLevel"),
-                            attrs.get("motion"), p.get("address") or ""])
+            fh.write(self._csv_tracks([(dev_id, fixes)], "", datetime.now(timezone.utc)))
 
     def _export_gpkg(self, dev_id, path, fixes):
         """traccar_points (every fix) + traccar_tracks (one line), the shared schema. '' or an error."""
@@ -5001,6 +5152,189 @@ class TraccarLive:
             return "positions could not be written"
         if self.tracks.get(dev_id) and self._write_tracks(trk, {dev_id: fixes})[0] < 0:
             return "track could not be written"
+        return ""
+
+    # ── Save tracks → Export to a file (several devices in one file) ──────
+    def tracks_layer(self):
+        """The tracks layer chosen in Settings → Layers, or None."""
+        lid = self.cfg["tracks_layer_id"]
+        return QgsProject.instance().mapLayer(lid) if lid else None
+
+    def track_export_rows(self):
+        """The window's devices with fixes, by name, ticked as in the device list."""
+        hidden = self.hidden_ids()
+        rows = [{"id": dev_id, "name": self._name(dev_id), "color": self._color(dev_id),
+                 "line": _fixes_text(tr), "checked": dev_id not in hidden}
+                for dev_id, tr in self.tracks.items() if tr]
+        rows.sort(key=lambda r: r["name"].lower())
+        return rows
+
+    def track_export_name(self):
+        """'tracks_2026-12-23_1415' (the window's end, local time), after the session tag if there is one."""
+        tag = self._tag_value(self.win["tag"] if self.win else "")
+        end = self.win["to"] if self.win and self.win.get("to") else datetime.now(timezone.utc)
+        return ((_safe_file_name(tag) + "_") if tag else "") + "tracks_" + \
+            end.astimezone().strftime("%Y-%m-%d_%H%M")
+
+    def open_track_export(self):
+        """Save tracks → Export to a file…: tick the tracks and the file type, then where to save it."""
+        if self.win is None:
+            self._bar("Nothing loaded yet — click ↻ Refresh or ▶ Live", _MSG_WARN)
+            return
+        rows = self.track_export_rows()
+        if not rows:
+            self._bar("No fixes in this window to export", _MSG_WARN)
+            return
+        s = QSettings()
+        dlg = ExportTracksDialog(rows, s.value(SETTINGS_NS + "/last_tracks_export_fmt", "GPX", type=str),
+                                 self.iface.mainWindow())
+        try:
+            if dlg.exec() != _DLG_OK:
+                return
+            ids, fmt = dlg.ids(), dlg.fmt()
+        finally:
+            dlg.deleteLater()
+        s.setValue(SETTINGS_NS + "/last_tracks_export_fmt", fmt)
+        exts, filt = _track_export_format(fmt)[1:3]
+        folder = (s.value(SETTINGS_NS + "/last_export_dir", "", type=str)
+                  or QgsProject.instance().homePath() or os.path.expanduser("~"))
+        path, _f = QFileDialog.getSaveFileName(self.iface.mainWindow(), "Export tracks to a file",
+                                               os.path.join(folder, self.track_export_name() + exts[0]), filt)
+        if not path:
+            return
+        if os.path.splitext(path)[1].lower() not in exts:
+            path += exts[0]
+        s.setValue(SETTINGS_NS + "/last_export_dir", os.path.dirname(path))
+        ok, msg = self.export_tracks(ids, path)
+        self._bar(msg, _MSG_OK if ok else _MSG_WARN)
+
+    def export_tracks(self, dev_ids, path):
+        """Write the tracks of devices dev_ids (their fixes in the time window) to one file, its type
+        from the extension: .gpx, .kml, .geojson / .json, .csv or .gpkg. Returns (ok, message)."""
+        if self.win is None:
+            return False, "Nothing loaded yet — click ↻ Refresh or ▶ Live"
+        tracks = [(d, list(self.tracks.get(d) or [])) for d in dev_ids]
+        tracks = [(d, pts) for d, pts in tracks if pts]
+        if not tracks:
+            return False, "No fixes in this window for the ticked devices"
+        ext = os.path.splitext(path)[1].lower()
+        saved = datetime.now(timezone.utc)
+        try:
+            if ext == ".gpkg":
+                err = self._export_tracks_gpkg(path, tracks)
+                if err:
+                    return False, "Could not save %s: %s" % (os.path.basename(path), err)
+            else:
+                write = {".kml": self._kml_tracks, ".geojson": self._geojson_tracks,
+                         ".json": self._geojson_tracks, ".csv": self._csv_tracks}.get(ext, self._gpx_tracks)
+                text = write(tracks, os.path.splitext(os.path.basename(path))[0], saved)
+                with open(path, "w", newline="", encoding="utf-8-sig" if ext == ".csv" else "utf-8") as fh:
+                    fh.write(text)
+        except OSError as exc:
+            return False, "Could not write %s: %s" % (path, exc)
+        return True, "Exported %d track%s to %s" % (len(tracks), "" if len(tracks) == 1 else "s",
+                                                    os.path.basename(path))
+
+    def _export_track_values(self, dev_id, pts, saved):
+        """A track's fields in a file: the tracks layer's, plus its colour and the session tag."""
+        v = _file_values(self._track_values(dev_id, pts, saved))
+        v["color"] = self._color(dev_id)
+        tag = self._tag_value(self.win["tag"])
+        if tag is not None:
+            v[self.cfg["tag_field"]] = tag
+        return v
+
+    def _gpx_tracks(self, tracks, title, saved):
+        """GPX 1.1: one track per device, each fix with its time and altitude."""
+        w, tag = self.win, self._tag_value(self.win["tag"])
+        out = ['<?xml version="1.0" encoding="UTF-8"?>',
+               '<gpx version="1.1" creator="Traccar Live (QGIS)" xmlns="http://www.topografix.com/GPX/1/1">',
+               "  <metadata>",
+               "    <name>%s</name>" % _xml(title),
+               "    <desc>%s</desc>" % _xml("Traccar fixes %s – %s" % (_local_text(w["frm"]) or "—",
+                                                                    _local_text(w["to"]) or "—")),
+               "    <time>%s</time>" % _iso(saved)]
+        if tag is not None:
+            out.append("    <keywords>%s</keywords>" % _xml(tag))
+        out.append("  </metadata>")
+        for dev_id, pts in tracks:
+            out += ["  <trk>", "    <name>%s</name>" % _xml(self._name(dev_id)),
+                    "    <desc>%s</desc>" % _xml(_fixes_text(pts)), "    <trkseg>"]
+            for p in pts:
+                ele = p.get("altitude")
+                out.append('      <trkpt lat="%s" lon="%s">%s<time>%s</time></trkpt>' % (
+                    _num(p["latitude"], 7), _num(p["longitude"], 7),
+                    "<ele>%s</ele>" % _num(ele, 1) if ele is not None else "", _iso(p["_t"])))
+            out += ["    </trkseg>", "  </trk>"]
+        out.append("</gpx>")
+        return "\n".join(out) + "\n"
+
+    def _kml_tracks(self, tracks, title, saved):
+        """KML: one line per device in its colour, with the track's fields."""
+        out = ['<?xml version="1.0" encoding="UTF-8"?>', '<kml xmlns="http://www.opengis.net/kml/2.2">',
+               "<Document>", "  <name>%s</name>" % _xml(title)]
+        for dev_id, pts in tracks:
+            v = self._export_track_values(dev_id, pts, saved)
+            c = QColor(v["color"])
+            coords = ["%s,%s,%s" % (_num(p["longitude"], 7), _num(p["latitude"], 7), _num(p.get("altitude"), 1))
+                      for p in pts]
+            if len(coords) == 1:             # a line needs two vertices
+                coords.append(coords[0])
+            out += ["  <Placemark>", "    <name>%s</name>" % _xml(v["name"]),
+                    "    <description>%s</description>" % _xml(_fixes_text(pts)),
+                    # KML colours are aabbggrr
+                    "    <Style><LineStyle><color>ff%02x%02x%02x</color><width>3</width></LineStyle></Style>"
+                    % (c.blue(), c.green(), c.red()),
+                    "    <ExtendedData>"]
+            out += ['      <Data name="%s"><value>%s</value></Data>' % (_xml(k), _xml(str(x)))
+                    for k, x in v.items() if x is not None and x != ""]
+            out += ["    </ExtendedData>",
+                    "    <LineString><tessellate>1</tessellate><coordinates>%s</coordinates></LineString>"
+                    % " ".join(coords),
+                    "  </Placemark>"]
+        out += ["</Document>", "</kml>"]
+        return "\n".join(out) + "\n"
+
+    def _geojson_tracks(self, tracks, title, saved):
+        """GeoJSON: one line per device (with altitude) and the track's fields."""
+        feats = []
+        for dev_id, pts in tracks:
+            coords = [[round(p["longitude"], 7), round(p["latitude"], 7), round(float(p.get("altitude") or 0), 1)]
+                      for p in pts]
+            if len(coords) == 1:             # a line needs two vertices
+                coords.append(coords[0])
+            feats.append({"type": "Feature", "properties": self._export_track_values(dev_id, pts, saved),
+                          "geometry": {"type": "LineString", "coordinates": coords}})
+        return json.dumps({"type": "FeatureCollection", "name": title, "features": feats},
+                          ensure_ascii=False) + "\n"
+
+    def _csv_tracks(self, tracks, _title, saved):
+        """CSV: one row per fix — latitude, longitude and the positions layer's fields (and the tag)."""
+        tag, tag_field = self._tag_value(self.win["tag"]), self.cfg["tag_field"]
+        buf = io.StringIO()
+        w = csv.writer(buf)
+        cols = None
+        for _dev_id, pts in tracks:
+            for p in pts:
+                v = {"latitude": _num(p["latitude"], 7), "longitude": _num(p["longitude"], 7)}
+                v.update(_file_values(self._fix_values(p, saved)))
+                if tag is not None:
+                    v[tag_field] = tag
+                if cols is None:
+                    cols = list(v)
+                    w.writerow(cols)
+                w.writerow(["" if v.get(c) is None else v.get(c) for c in cols])
+        return buf.getvalue()
+
+    def _export_tracks_gpkg(self, path, tracks):
+        """traccar_points (every fix) + traccar_tracks (a line per device), the shared schema. '' or an error."""
+        pts, trk, errors = create_template_gpkg(path)
+        if errors:
+            return "; ".join(errors)
+        if self._write_points(pts, [p for _d, ps in tracks for p in ps])[0] < 0:
+            return "positions could not be written"
+        if self._write_tracks(trk, dict(tracks), replace=False)[0] < 0:
+            return "tracks could not be written"
         return ""
 
     # ════════════════════════════════════════════════════════════════════════
@@ -5222,15 +5556,46 @@ class TraccarLive:
             return "num"
         return "text"
 
+    # ── Field values: the layers and the exported files use the same names ──
+    def _fix_values(self, p, saved):
+        """A fix's field values (positions layer, CSV export)."""
+        dev_id = p.get("deviceId")
+        info = self.devices.get(dev_id, {})
+        attrs = p.get("attributes") or {}
+        return {
+            "device_id": dev_id, "name": self._name(dev_id), "status": info.get("status", ""),
+            "fix_time": p["_t"], "fix_local": _local_text(p["_t"]),
+            "speed_kmh": round((p.get("speed") or 0) * 1.852, 1),
+            "course": p.get("course") or 0.0, "altitude_m": p.get("altitude") or 0.0,
+            "accuracy_m": p.get("accuracy") or 0.0, "battery": attrs.get("batteryLevel"),
+            "address": p.get("address") or "", "motion": str(attrs.get("motion", "")),
+            "fetched_at": saved,
+        }
+
+    def _track_values(self, dev_id, pts, saved):
+        """A track's field values (tracks layer, KML / GeoJSON export)."""
+        w = self.win
+        return {
+            "device_id": dev_id, "name": self._name(dev_id),
+            "start_time": pts[0]["_t"], "last_update": pts[-1]["_t"],
+            "start_local": _local_text(pts[0]["_t"]), "last_local": _local_text(pts[-1]["_t"]),
+            "from_time": w["frm"], "to_time": w["to"], "n_points": len(pts), "saved_at": saved,
+        }
+
+    def _tag_value(self, tag=None):
+        """The session tag for the tag field (Settings → Incident), or None; a window's tag beats the text."""
+        tag_text = tag or self.cfg["tag_text"]
+        return tag_text if (self.cfg["tag_enabled"] and self.cfg["tag_field"] and tag_text) else None
+
     def _attrs(self, fields, vals, tag):
         """{field index: value}, converted to each field's type; tag beats other values."""
-        tag_text = tag or self.cfg["tag_text"]
-        tag_field = self.cfg["tag_field"] if (self.cfg["tag_enabled"] and tag_text) else ""
+        tag_value = self._tag_value(tag)
+        tag_field = self.cfg["tag_field"] if tag_value is not None else ""
         out = {}
         for i, field in enumerate(fields):
             name = field.name()
             if name == tag_field:
-                out[i] = tag_text
+                out[i] = tag_value
                 continue
             if name not in vals or vals[name] is None:
                 continue
@@ -5285,18 +5650,7 @@ class TraccarLive:
         tag = self.win["tag"] if self.win else ""
         feats = []
         for p in positions:
-            dev_id = p.get("deviceId")
-            info = self.devices.get(dev_id, {})
-            attrs = p.get("attributes") or {}
-            vals = {
-                "device_id": dev_id, "name": self._name(dev_id), "status": info.get("status", ""),
-                "fix_time": p["_t"], "fix_local": _local_text(p["_t"]),
-                "speed_kmh": round((p.get("speed") or 0) * 1.852, 1),
-                "course": p.get("course") or 0.0, "altitude_m": p.get("altitude") or 0.0,
-                "accuracy_m": p.get("accuracy") or 0.0, "battery": attrs.get("batteryLevel"),
-                "address": p.get("address") or "", "motion": str(attrs.get("motion", "")),
-                "fetched_at": saved,
-            }
+            vals = self._fix_values(p, saved)
             if name_field:
                 vals[name_field] = vals["name"]
             xy = tr.transform(QgsPointXY(p["longitude"], p["latitude"]))
@@ -5339,12 +5693,7 @@ class TraccarLive:
             if len(xy) == 1:             # a line needs two vertices
                 xy, zs, ms = xy * 2, zs * 2, ms * 2
             line = QgsLineString([q.x() for q in xy], [q.y() for q in xy], zs, ms)
-            vals = {
-                "device_id": dev_id, "name": self._name(dev_id),
-                "start_time": pts[0]["_t"], "last_update": pts[-1]["_t"],
-                "start_local": _local_text(pts[0]["_t"]), "last_local": _local_text(pts[-1]["_t"]),
-                "from_time": w["frm"], "to_time": w["to"], "n_points": len(pts), "saved_at": saved,
-            }
+            vals = self._track_values(dev_id, pts, saved)
             if name_field:
                 vals[name_field] = vals["name"]
             feats.append(QgsVectorLayerUtils.createFeature(

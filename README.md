@@ -14,9 +14,10 @@ A QGIS plugin that shows your [Traccar](https://www.traccar.org) GPS devices on 
 - **Playback** — replay the tracks in the time window, markers moving along them, at 1× up to 1 hour per second.
 - **Live view drawn on the map** (nothing added to the Layers panel) or as temporary layers when you want Identify, styling or printing.
 - **Two layers, saved on demand** — positions and tracks, into any point / line layers, in any CRS.
+- **Export tracks to a file** — *Save tracks → Export to a file…*: the ticked devices' tracks in one **GPX, KML, GeoJSON, CSV** or GeoPackage file, with the layers' field names, as the QField plugin's export.
 - **Same layers and fields as the QField plugin [Traccar_QField](https://github.com/TyHol/Traccar_QField)**, so one GeoPackage works in the office and in the field.
 
-Works in **QGIS 3.28 – 4.x** (Qt 5 and Qt 6). Latest release: **[v0.8.0](https://github.com/TyHol/Traccar_QGIS/releases/latest)** · Changes: [CHANGES.md](CHANGES.md)
+Works in **QGIS 3.28 – 4.x** (Qt 5 and Qt 6). Latest release: **[v0.9.0](https://github.com/TyHol/Traccar_QGIS/releases/latest)** · Changes: [CHANGES.md](CHANGES.md)
 
 ---
 
@@ -82,7 +83,7 @@ The device table shows each device's fixes in the window, their time span, speed
 |---|---|
 | GPX | a track (`trk`) with every fix — time and altitude — plus a waypoint at the last fix; opens in Garmin BaseCamp, Google Earth, Strava etc. |
 | GeoPackage | `traccar_points` (every fix) and `traccar_tracks` (one line), the same tables as *New GeoPackage* |
-| CSV | one row per fix: time (UTC and local), latitude / longitude, altitude, speed, course, accuracy, battery, motion, address |
+| CSV | one row per fix: `latitude`, `longitude` and the positions layer's fields (`fix_time`, `fix_local`, `speed_kmh`, `battery` …), as *Export to a file* |
 
 A device with no fixes in the window but a last known position gets just that point.
 
@@ -128,6 +129,25 @@ Either way: each device has its own colour, for its marker and its track, marked
 
 - Points and lines are reprojected to the layer's CRS and adapted to its type (2D / Z / M, single or multi). Tracks carry altitude as Z and the fix time as M where the layer has them.
 - If the layer is already being edited, the new features go into that edit session for you to save.
+- **〰 Save tracks** asks first: **Save to *layer*** (the table above) or **Export to a file…** (below).
+
+### Exporting tracks
+**〰 Save tracks → Export to a file…** writes tracks to a file instead of a layer (nothing is written to your layers):
+
+1. Tick the tracks to export — every device with fixes in the time window is listed, ticked as in the device list (*All* / *None* at the top).
+2. Choose the **File type** (remembered):
+
+   | Type | Contains |
+   |---|---|
+   | GPX | one track per device, each fix with its time and altitude — for GPS apps and devices |
+   | KML | one line per device in its colour, with the track's fields — for Google Earth |
+   | GeoJSON | one line per device (with altitude) and the track's fields — for QGIS and web maps |
+   | CSV | one row per fix: `latitude`, `longitude` and the positions layer's fields — for Excel, Google Sheets, QGIS (UTF-8 with a byte-order mark, so Excel shows accented names correctly) |
+   | GeoPackage | `traccar_points` (every fix) and `traccar_tracks` (one line per device), the same tables as *New GeoPackage* |
+
+3. Click **Export…** and choose where to save it. The file name starts as `tracks_` + the window's end date and time, after the session tag if there is one.
+
+Files use the same field names as the layers (below), plus `color`, and the session tag if one is set — the same as the QField plugin's exports. All are in WGS 84.
 
 ### Fields
 Fields are filled **by name** — whichever of these your layer has; others are left alone.
@@ -172,7 +192,7 @@ Your Traccar login is kept in **QGIS's password manager** (Settings → Options 
 
 ## Development
 - The plugin is [`traccar_live.py`](traccar_live.py) (+ `__init__.py`, `metadata.txt`).
-- [`tests/test_plugin.py`](tests/test_plugin.py) — 151 checks against a fake Traccar server, run inside QGIS's Python (settings go to a temporary folder, never your QGIS profile):
+- [`tests/test_plugin.py`](tests/test_plugin.py) — 284 checks against a fake Traccar server, run inside QGIS's Python (settings go to a temporary folder, never your QGIS profile):
   ```
   set QT_QPA_PLATFORM=offscreen
   python-qgis-ltr.bat tests\test_plugin.py      (QGIS 3.x)

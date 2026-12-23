@@ -839,6 +839,8 @@ def t16c_export_device_files():
         rows = list(_csv.DictReader(fh))
     check("CSV: one row per fix with lat/lon", ok and len(rows) == n and rows[0]["name"] == "Phone A"
           and float(rows[0]["latitude"]) == plugin.tracks[1][0]["latitude"], msg)
+    check("CSV: the positions layer's field names (as Export to a file)",
+          {f for f, _t in mod.POINT_SCHEMA if f != "tag"} <= set(rows[0]), list(rows[0]))
     gp = os.path.join(TMP, "phone_a.gpkg")
     ok, msg = plugin.export_device(1, gp)
     p_l = QgsVectorLayer(gp + "|layername=traccar_points", "p", "ogr")
@@ -848,6 +850,146 @@ def t16c_export_device_files():
     ok, msg = plugin.export_device(3, os.path.join(TMP, "spare.gpx"))
     check("device with no fixes → clear message, no file", not ok and "No fixes" in msg
           and not os.path.exists(os.path.join(TMP, "spare.gpx")), msg)
+
+
+@test
+def t16c2_export_tracks():
+    import csv as _csv
+    import xml.etree.ElementTree as ET  # nosec B405 - parses the files this test just wrote
+    from qgis.PyQt.QtGui import QColor
+    load(3 * 24 * 60)                                  # 3 days: Phone A (240 fixes) and Van 3 (20)
+    n1, n2 = len(plugin.tracks[1]), len(plugin.tracks[2])
+    plugin.set_device_shown(2, False)
+    rows = plugin.track_export_rows()
+    check("Export lists the devices with fixes, by name, ticked as in the device list",
+          [(r["name"], r["checked"]) for r in rows] == [("Phone A", True), ("Van 3", False)]
+          and rows[0]["line"].startswith("%d fixes" % n1), rows)
+    plugin.show_all()
+    old_tag = {k: plugin.cfg[k] for k in ("tag_enabled", "tag_field", "tag_text")}
+    plugin.cfg.update({"tag_enabled": True, "tag_field": "tag", "tag_text": "INC/7"})
+    try:
+        name = plugin.track_export_name()
+        check("Export file name: the tag (file-safe) + tracks_ + the window's end",
+              name == "INC_7_tracks_" + plugin.win["to"].astimezone().strftime("%Y-%m-%d_%H%M"), name)
+
+        gpx = os.path.join(TMP, "both.gpx")
+        ok, msg = plugin.export_tracks([1, 2], gpx)
+        root = ET.parse(gpx).getroot()  # nosec B314
+        ns = {"g": "http://www.topografix.com/GPX/1/1"}
+        trks = root.findall("g:trk", ns)
+        check("Export GPX: one track per device with every fix, its time and altitude",
+              ok and "2 tracks" in msg and [x.find("g:name", ns).text for x in trks] == ["Phone A", "Van 3"]
+              and [len(x.findall(".//g:trkpt", ns)) for x in trks] == [n1, n2]
+              and trks[0].find(".//g:trkpt/g:time", ns).text.endswith("Z")
+              and trks[0].find(".//g:trkpt/g:ele", ns) is not None, msg)
+        check("Export GPX: the session tag as keywords", root.find("g:metadata/g:keywords", ns).text == "INC/7")
+
+        kml = os.path.join(TMP, "both.kml")
+        ok, msg = plugin.export_tracks([1, 2], kml)
+        kn = {"k": "http://www.opengis.net/kml/2.2"}
+        pms = ET.parse(kml).getroot().findall(".//k:Placemark", kn)  # nosec B314
+        c = QColor(plugin._color(1))
+        data = {x.get("name"): x.find("k:value", kn).text for x in pms[0].findall(".//k:Data", kn)}
+        check("Export KML: a line per device in its colour (aabbggrr) with the track's fields and the tag",
+              ok and len(pms) == 2
+              and pms[0].find(".//k:LineStyle/k:color", kn).text == "ff%02x%02x%02x" % (c.blue(), c.green(), c.red())
+              and data.get("n_points") == str(n1) and data.get("tag") == "INC/7"
+              and data.get("color") == plugin._color(1)
+              and len(pms[0].find(".//k:coordinates", kn).text.split()) == n1, (msg, data))
+
+        gj = os.path.join(TMP, "both.geojson")
+        ok, msg = plugin.export_tracks([1, 2], gj)
+        with open(gj, encoding="utf-8") as fh:
+            doc = json.load(fh)
+        f0 = doc["features"][0]
+        check("Export GeoJSON: a 3D line per device with the tracks layer's fields, colour and tag",
+              ok and len(doc["features"]) == 2 and f0["geometry"]["type"] == "LineString"
+              and len(f0["geometry"]["coordinates"]) == n1 and len(f0["geometry"]["coordinates"][0]) == 3
+              and f0["properties"]["device_id"] == 1 and f0["properties"]["n_points"] == n1
+              and f0["properties"]["start_time"].endswith("Z") and f0["properties"]["tag"] == "INC/7"
+              and f0["properties"]["color"] == plugin._color(1), (msg, f0["properties"]))
+        gl = QgsVectorLayer(gj, "gj", "ogr")
+        check("Export GeoJSON opens in QGIS", gl.isValid() and gl.featureCount() == 2)
+
+        csvp = os.path.join(TMP, "both.csv")
+        ok, msg = plugin.export_tracks([1, 2], csvp)
+        with open(csvp, "rb") as fh:
+            bom = fh.read(3) == b"\xef\xbb\xbf"
+        with open(csvp, encoding="utf-8-sig", newline="") as fh:
+            crows = list(_csv.DictReader(fh))
+        check("Export CSV: a row per fix, latitude / longitude, the positions layer's fields, tag, BOM",
+              ok and bom and len(crows) == n1 + n2 and {f for f, _t in mod.POINT_SCHEMA} <= set(crows[0])
+              and crows[0]["tag"] == "INC/7" and crows[-1]["name"] == "Van 3"
+              and float(crows[0]["latitude"]) == round(plugin.tracks[1][0]["latitude"], 7),
+              (msg, list(crows[0]) if crows else None))
+
+        gp = os.path.join(TMP, "both.gpkg")
+        ok, msg = plugin.export_tracks([1, 2], gp)
+        p_l = QgsVectorLayer(gp + "|layername=traccar_points", "p", "ogr")
+        t_l = QgsVectorLayer(gp + "|layername=traccar_tracks", "t", "ogr")
+        check("Export GeoPackage: every fix and a track per device, tagged",
+              ok and p_l.featureCount() == n1 + n2 and t_l.featureCount() == 2
+              and {f["tag"] for f in t_l.getFeatures()} == {"INC/7"}, msg)
+
+        nofile = os.path.join(TMP, "spare_only.gpx")
+        ok, msg = plugin.export_tracks([3], nofile)
+        check("Export with no fixes for the ticked devices → a message, no file",
+              not ok and "No fixes" in msg and not os.path.exists(nofile), msg)
+    finally:
+        plugin.cfg.update(old_tag)
+
+    plugin.open_main()
+    d = plugin.dock
+    d._fill_save_tracks_menu()
+    texts = [a.text() for a in d.save_trk_menu.actions()]
+    check("Save tracks button: Save to <layer> or Export to a file…",
+          d.save_trk_btn.menu() is d.save_trk_menu and len(texts) == 2 and texts[0].startswith("Save to ")
+          and texts[1] == "Export to a file…", texts)
+
+    dlg = mod.ExportTracksDialog(plugin.track_export_rows(), "CSV")
+    dlg._tick_all(mod._UNCHECKED)
+    dlg._accept()
+    check("Export dialog: nothing ticked → asks for a track, stays open",
+          "Tick at least one" in dlg.status.text() and dlg.result() != mod._DLG_OK
+          and dlg.fmt() == "CSV" and "One row per fix" in dlg.fmt_hint.text(), dlg.status.text())
+    dlg.deleteLater()
+
+    # Export to a file… end to end: untick Van 3, switch to GeoJSON, a file name without an extension
+    seen = []
+
+    def fake_exec(self):
+        seen.append(self.fmt())
+        for it in self._items():
+            if it.text().startswith("Van 3"):
+                it.setCheckState(mod._UNCHECKED)
+        self.fmt_box.setCurrentIndex(self.fmt_box.findData("GeoJSON"))
+        return mod._DLG_OK
+
+    class FakeFileDialog:
+        @staticmethod
+        def getSaveFileName(_parent, _caption, suggested, _filt):
+            seen.append(suggested)
+            return os.path.join(TMP, "picked"), ""
+
+    orig_exec, orig_fd = mod.ExportTracksDialog.exec, mod.QFileDialog
+    QSettings().setValue("TraccarLive/last_tracks_export_fmt", "KML")
+    mod.ExportTracksDialog.exec = fake_exec
+    mod.QFileDialog = FakeFileDialog
+    try:
+        plugin.open_track_export()
+    finally:
+        mod.ExportTracksDialog.exec = orig_exec
+        mod.QFileDialog = orig_fd
+    out = os.path.join(TMP, "picked.geojson")
+    names = []
+    if os.path.exists(out):
+        with open(out, encoding="utf-8") as fh:
+            names = [f["properties"]["name"] for f in json.load(fh)["features"]]
+    check("Export to a file…: last type preselected; the ticks, type and extension are used; type remembered",
+          len(seen) == 2 and seen[0] == "KML" and seen[1].endswith(".geojson")
+          and os.path.basename(seen[1]).startswith("tracks_") and names == ["Phone A"]
+          and QSettings().value("TraccarLive/last_tracks_export_fmt") == "GeoJSON", (seen, names))
+    load(180)
 
 
 @test
